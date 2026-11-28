@@ -1,0 +1,60 @@
+name: 20261128 選手別東南西北座席相性集計
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'player-seat-affinity-run-20261128.txt'
+
+permissions:
+  contents: read
+
+jobs:
+  player-seat-affinity:
+    name: 56選手座席別トップ率順位平均ptを集計
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: コード取得
+        uses: actions/checkout@v4
+      - name: Python環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 20261128正本2,084試合を固定タグで読み込み
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import hashlib,json,sqlite3
+          from pathlib import Path
+          from scripts.export_weekly_delta_20261128 import source_release
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag="20261128-0102-1b6bd367"
+          release,asset=source_release(tag)
+          assert release["tag_name"]==tag
+          path=Path("seat-player-work")
+          path.mkdir(exist_ok=True)
+          archive=path/"source-database.zip"
+          db=path/"current.sqlite3"
+          sha=download_asset(asset["browser_download_url"],asset["size"],archive)
+          assert not asset.get("digest") or asset["digest"]=="sha256:"+sha
+          info=extract_sqlite(archive,db)
+          conn=sqlite3.connect(db)
+          assert conn.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+          assert [conn.execute("SELECT COUNT(*) FROM "+x).fetchone()[0] for x in ("game","kyoku","event")]==[2084,25437,2779703]
+          assert conn.execute("SELECT MAX(date) FROM game").fetchone()[0]=="2026-11-27"
+          conn.close()
+          Path("results/player_seat_affinity_20261128").mkdir(parents=True,exist_ok=True)
+          (Path("results/player_seat_affinity_20261128")/"source_metadata.json").write_text(json.dumps({"source_release":tag,"source_zip_sha256":sha,"sqlite_bytes":info["sqlite_bytes"],"validation":"ok"},ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+          print("CURRENT_CANONICAL_VERIFIED",tag,sha,flush=True)
+          PY
+      - name: 既存の席定義SQLを利用して選手別の席相性を全件集計
+        run: |
+          python research/player_seat_affinity_20261128.py seat-player-work/current.sqlite3
+      - name: 集計全ファイルの保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: player-seat-affinity-20261128-all-seasons-current
+          path: results/player_seat_affinity_20261128/*
+          compression-level: 6
+          if-no-files-found: error
+          retention-days: 30
