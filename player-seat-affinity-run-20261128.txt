@@ -1,0 +1,1 @@
+Run 20261128 fixed 2084-game current player-seat affinity. Keep previous research and backup untouched.
