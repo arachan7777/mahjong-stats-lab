@@ -1,0 +1,52 @@
+name: ガラクタリーチ SQL06 検証
+on:
+  push:
+    branches: [research/reach-common-20261129]
+    paths:
+      - 'sql/reach_garakuta_v01.sql'
+      - 'scripts/validate_reach_garakuta_v01.py'
+      - '.github/workflows/reach-garakuta-v01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-common-v01
+          run-id: 46243720865
+          github-token: ${{ github.token }}
+          path: /tmp/reach01
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-battle-wait-v01
+          run-id: 46249997834
+          github-token: ${{ github.token }}
+          path: /tmp/reach04
+      - name: 固定版DB取得
+        run: |
+          curl -fL --retry 3 'https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip' -o /tmp/database.zip
+          python - <<'PY'
+          import zipfile,shutil
+          with zipfile.ZipFile('/tmp/database.zip') as z:
+              files=[x for x in z.infolist() if not x.is_dir() and x.filename.endswith(('.sqlite3','.sqlite','.db'))]
+              assert len(files)==1,files
+              with z.open(files[0]) as src,open('/tmp/ml.sqlite3','wb') as dst: shutil.copyfileobj(src,dst)
+          PY
+      - name: SQL06実行
+        run: python -u scripts/validate_reach_garakuta_v01.py /tmp/ml.sqlite3 /tmp/reach01 /tmp/reach04
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reach-garakuta-v01
+          path: results/reach06/
+          if-no-files-found: warn
+          retention-days: 14
