@@ -1,0 +1,115 @@
+name: 七対子二択・安全牌分類ランキング
+on:
+  push:
+    branches: [research/chiitoi-nibuichi-20261128]
+    paths: ['.github/workflows/chiitoi-nibuichi-safety.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  safety:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: chiitoi-nibuichi-inventory
+          run-id: 46252598188
+          github-token: ${{ github.token }}
+          path: input
+      - name: Reuse approved safety history
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install mahjong==1.4.0
+          curl --fail --location --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/chiitoi.zip
+          python - <<'PY'
+          import shutil,zipfile
+          from pathlib import Path
+          with zipfile.ZipFile('/tmp/chiitoi.zip') as z:
+              xs=[x for x in z.infolist() if not x.is_dir() and Path(x.filename).suffix.lower() in ('.sqlite3','.sqlite','.db','.db3')]
+              assert len(xs)==1
+              with z.open(xs[0]) as s,open('/tmp/chiitoi.sqlite3','wb') as d:shutil.copyfileobj(s,d)
+          PY
+          python - <<'PY'
+          import csv,json,sys,collections,pathlib
+          sys.path.insert(0,"scripts")
+          from dontsuka_v026_7_core import History
+          from dontsuka_v026_2a_audit import events
+          from dontsuka_v026_extract import connect_readonly,sha256_file
+          P=pathlib.Path
+          db=P("/tmp/chiitoi.sqlite3")
+          assert sha256_file(db)=="105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf"
+          c=connect_readonly(db)
+          assert [r[0] for r in c.execute("PRAGMA quick_check")]==["ok"]
+          assert {t:c.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("game","kyoku","event")}=={"game":2084,"kyoku":25437,"event":2779703}
+          with P("input/decisions_enriched.csv").open(encoding="utf-8-sig") as f: rows=list(csv.DictReader(f))
+          assert len(rows)==2281==len({(r["kyoku_id"],r["player_id"]) for r in rows})
+          assert sum(r["classification"]=="discarded_only_self_drawn" for r in rows)==141
+          by=collections.defaultdict(dict)
+          for r in rows:by[int(r["kyoku_id"])][int(r["event_id"])]=r
+          out=P("output");out.mkdir()
+          found=[];pairs=[]
+          for ky,targets in sorted(by.items()):
+              hist=History();todo=set(targets)
+              for e in events(c,ky):
+                  if e["id"] in targets:
+                      r=targets[e["id"]];p=int(r["player_id"])
+                      assert e["type"]=="discard" and e["actor"]==p
+                      opponents=sorted(q for q in hist.established if q!=p)
+                      s=[];d=[]
+                      for q in opponents:
+                          aa=hist.genbutsu(q,dict(e,tile=r["selected"]))
+                          bb=hist.genbutsu(q,dict(e,tile=r["discarded"]))
+                          s.append(aa[0]);d.append(bb[0])
+                          pairs.append(dict(event_id=r["event_id"],kyoku_id=ky,player_id=p,target_id=q,selected=r["selected"],discarded=r["discarded"],selected_safe=aa[0],discarded_safe=bb[0],selected_reason=aa[1],discarded_reason=bb[1],selected_evidence=aa[2],discarded_evidence=bb[2]))
+                      def label(a):return "no_reach" if not a else "safe_all" if all(a) else "non_safe_all" if not any(a) else "mixed"
+                      r.update(opponent_reaches=len(opponents),selected_safety=label(s),discarded_safety=label(d),safety_pair=label(s)+"__"+label(d))
+                      found.append(r);todo.remove(e["id"])
+                  if e["type"] not in ("ron","tsumo","ryukyoku"):hist.record(e)
+                  if not todo:break
+              assert not todo
+          assert len(found)==2281 and len({r["event_id"] for r in found})==2281
+          assert len(pairs)==sum(r["opponent_reaches"] for r in found)
+          def write(name,rs):
+              if not rs:return
+              with (out/name).open("w",encoding="utf-8-sig",newline="") as f:
+                  w=csv.DictWriter(f,fieldnames=list(rs[0]));w.writeheader();w.writerows(rs)
+          write("decisions_safety.csv",found);write("opponent_safety.csv",pairs)
+          a=collections.defaultdict(collections.Counter)
+          for r in found:
+              groups=[("overall","all"),("visible",r["visible_class"]),("unseen",r["unseen_class"]),("safety",r["safety_pair"])]
+              if r["opponent_reaches"]:groups.append(("reach","opponent_reach"))
+              for basis,group in groups:
+                  for scope in ("all",r["season"]):
+                      for pid,name in (("all","全選手"),(r["player_id"],r["name"])):
+                          z=a[(scope,basis,group,pid,name)];z["n"]+=1;z["miss"]+=r["classification"]=="discarded_only_self_drawn";z["wins"]+=r["classification"]=="actual_win"
+          stats=collections.defaultdict(list)
+          for (scope,basis,group,pid,name),z in a.items():
+              stats[(scope,basis,group)].append(dict(scope=scope,basis=basis,group=group,player_id=pid,name=name,n=z["n"],miss=z["miss"],wins=z["wins"],rate=100*z["miss"]/z["n"]))
+          ranked=[]
+          for key,rs in sorted(stats.items()):
+              total=next(r for r in rs if r["player_id"]=="all")
+              indiv=sorted((r for r in rs if r["player_id"]!="all"),key=lambda r:(-r["rate"],-r["n"],r["name"]))
+              assert sum(r["n"] for r in indiv)==total["n"] and sum(r["miss"] for r in indiv)==total["miss"]
+              ranked+=rs
+              if key[0]=="all":
+                  print("GROUP",json.dumps(total,ensure_ascii=False))
+                  if key[1] in ("visible","unseen","reach") or key[1]=="safety":
+                      for r in indiv[:5]:print("RANK",json.dumps(r,ensure_ascii=False))
+                      for r in [r for r in indiv if r["n"]>=10][:5]:print("RANK10",json.dumps(r,ensure_ascii=False))
+          write("rankings.csv",ranked)
+          m={"source_run":46252598188,"rows":len(found),"miss":sum(r["classification"]=="discarded_only_self_drawn" for r in found),"duplicate_keys":0,"opponent_pairs":len(pairs),"opponent_reach_choices":sum(r["opponent_reaches"]>0 for r in found),"safety_definition":"Stage 7 History.genbutsu; each established opponent separately, aggregate safe to all / non-safe to all / mixed; no reach separate","metric":"provisional self-draw misses/all first choices, any actual win safe; no virtual ron or wait-change reclassification"}
+          (out/"audit.json").write_text(json.dumps(m,ensure_ascii=False,indent=2))
+          print("AUDIT",json.dumps(m,ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chiitoi-nibuichi-safety-rankings
+          path: output/
+          retention-days: 30
