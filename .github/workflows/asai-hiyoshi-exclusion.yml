@@ -1,0 +1,36 @@
+name: 浅井堂岐 日吉実況除外比較用試合明細
+on:
+  push:
+    branches: [research/reach-common-20261129]
+    paths:
+      - '.github/workflows/asai-hiyoshi-exclusion.yml'
+permissions:
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          curl -fL --retry 3 'https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip' -o /tmp/database.zip
+          python - <<'PY'
+          import zipfile,shutil,hashlib,sqlite3,csv
+          from pathlib import Path
+          with zipfile.ZipFile('/tmp/database.zip') as z:
+              files=[x for x in z.infolist() if not x.is_dir() and x.filename.endswith(('.sqlite3','.sqlite','.db'))]
+              assert len(files)==1
+              with z.open(files[0]) as s,open('/tmp/ml.sqlite3','wb') as d:shutil.copyfileobj(s,d)
+          p=Path('/tmp/ml.sqlite3')
+          with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row
+          rows=[dict(r) for r in c.execute("""SELECT g.id AS game_id,g.date,ls.start_year,ss.stage,p.id AS player_id,p.name AS player_name,t.name AS team_name,r.rank AS game_rank,COALESCE(r.league_points,0)+COALESCE(r.penalty_league_points,0) AS pt FROM game_player_result r JOIN game g ON g.id=r.game_id JOIN season_stage ss ON ss.id=g.season_stage_id JOIN league_season ls ON ls.id=ss.league_season_id JOIN player p ON p.id=r.player_id JOIN team t ON t.id=r.team_id ORDER BY g.id,p.id""")]
+          assert len(rows)==8336 and len({r['game_id'] for r in rows})==2084 and len({r['player_id'] for r in rows})==56
+          with open('game_results.csv','w',encoding='utf-8-sig',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+          print('TARGET', [r for r in rows if r['game_id']==1569])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asai-hiyoshi-game-results
+          path: game_results.csv
+          retention-days: 30
