@@ -1,0 +1,126 @@
+name: 七対子二択・基礎抽出
+on:
+  push:
+    branches: [research/chiitoi-nibuichi-20261128]
+    paths: ['.github/workflows/chiitoi-nibuichi-observations.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch approved DB and extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/chiitoi.zip
+          python - <<'PY'
+          import shutil, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile('/tmp/chiitoi.zip') as z:
+              xs=[x for x in z.infolist() if not x.is_dir() and Path(x.filename).suffix.lower() in ('.sqlite3','.sqlite','.db','.db3')]
+              assert len(xs)==1
+              with z.open(xs[0]) as s,open('/tmp/chiitoi.sqlite3','wb') as d:shutil.copyfileobj(s,d)
+          PY
+          python - <<'PY'
+          import csv, json, sqlite3, sys, hashlib
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          sys.path.insert(0,"scripts")
+          from dontsuka_v026_2a_replay import Replay, normal, tile, TYPES
+          from dontsuka_v026_extract import connect_readonly, sha256_file
+          db=Path("/tmp/chiitoi.sqlite3")
+          assert sha256_file(db)=="105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf"
+          c=connect_readonly(db)
+          assert [r[0] for r in c.execute("PRAGMA quick_check")]==["ok"]
+          counts={t:c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("game","kyoku","event")}
+          assert counts=={"game":2084,"kyoku":25437,"event":2779703},counts
+          def events(ky):
+              for row in c.execute("SELECT id,type,event_order FROM event WHERE kyoku_id=? ORDER BY event_order,id",(ky,)):
+                  e=dict(row);k=e["type"]
+                  if k in ("ron","tsumo","ryukyoku"):yield e;continue
+                  if k not in ("haipai","draw","discard","reach","dora_indicator",*TYPES):raise ValueError(k)
+                  d=dict(c.execute(f"SELECT * FROM {k}_event WHERE event_id=?",(e["id"],)).fetchone())
+                  e.update(actor=d.get("actor_player_id"),target=d.get("target_player_id"),tile=d.get("tile"),hand=d.get("hand"),block=d.get("block"),accepted=d.get("is_accepted"),declaration=d.get("is_reach_declaration"),rinshan=d.get("is_rinshan"),wall=d.get("wall_remaining_count"),dora_type=d.get("dora_type"))
+                  if k=="dora_indicator":e["tile"]=d["dora_indicator_tile"]
+                  yield e
+          def shape(h):
+              return Counter(Counter(normal(x) for x in h).values())
+          def wait(h):
+              n=Counter(normal(x) for x in h)
+              return next((t for t,v in n.items() if v==1),None) if len(h)==13 and shape(h)=={2:6,1:1} else None
+          players=dict(c.execute("SELECT id,name FROM player"))
+          out=Path("results/chiitoi_nibuichi");out.mkdir(parents=True,exist_ok=True)
+          fields="game_id kyoku_id date season player_id name event_id event_order first_in_player_kyoku declaration selected discarded selected_draw_event discarded_draw_event selected_other_discard_event discarded_other_discard_event changed_wait_event actual_win actual_win_event actual_win_type classification".split()
+          agg=defaultdict(Counter);total=Counter()
+          with (out/"decisions.csv").open("w",encoding="utf-8-sig",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=fields);w.writeheader()
+              for g in c.execute("SELECT k.id,k.game_id,g.date,l.start_year FROM kyoku k JOIN game g ON g.id=k.game_id JOIN season_stage s ON s.id=g.season_stage_id JOIN league_season l ON l.id=s.league_season_id ORDER BY k.id"):
+                  ky,gid,date,season=g
+                  rp=Replay(); candidates=defaultdict(list)
+                  wins={r["actor_player_id"]:dict(r) for r in c.execute("SELECT a.actor_player_id,a.event_id,e.type FROM agari_event a JOIN event e ON e.id=a.event_id WHERE e.kyoku_id=?",(ky,))}
+                  for e in events(ky):
+                      k=e["type"];p=e.get("actor");eid=e["id"]
+                      if k in ("ron","tsumo","ryukyoku"):continue
+                      if k in ("draw","discard"):
+                          t=normal(tile(e["tile"]))
+                          for q,rs in candidates.items():
+                              for r in rs:
+                                  if k=="draw" and q==p:
+                                      for label in ("selected","discarded"):
+                                          if t==r[label] and not r[label+"_draw_event"]:r[label+"_draw_event"]=eid
+                                  elif k=="discard" and q!=p:
+                                      for label in ("selected","discarded"):
+                                          if t==r[label] and not r[label+"_other_discard_event"]:r[label+"_other_discard_event"]=eid
+                      new=None
+                      if k=="discard" and not rp.melds[p] and len(rp.hands[p])==14 and shape(rp.hands[p])=={2:6,1:2}:
+                          n=Counter(normal(x) for x in rp.hands[p])
+                          if n[t]==1:
+                              selected=next(x for x,v in n.items() if v==1 and x!=t)
+                              new=dict.fromkeys(fields,"")
+                              new.update(game_id=gid,kyoku_id=ky,date=date,season=season,player_id=p,name=players[p],event_id=eid,event_order=e["event_order"],first_in_player_kyoku=int(not candidates[p]),declaration=int(bool(e["declaration"])),selected=selected,discarded=t)
+                      rp.step(e)
+                      if k in ("discard",*TYPES):
+                          current=wait(rp.hands[p]) if not rp.melds[p] else None
+                          for r in candidates[p]:
+                              if current!=r["selected"] and not r["changed_wait_event"]:r["changed_wait_event"]=eid
+                      if new:
+                          assert wait(rp.hands[p])==new["selected"]
+                          candidates[p].append(new)
+                  for p,rs in candidates.items():
+                      for r in rs:
+                          won=wins.get(p)
+                          a=bool(r["selected_draw_event"]);b=bool(r["discarded_draw_event"])
+                          r.update(actual_win=int(bool(won)),actual_win_event=won["event_id"] if won else "",actual_win_type=won["type"] if won else "")
+                          r["classification"]="actual_win" if won else "both_self_drawn" if a and b else "discarded_only_self_drawn" if b else "selected_only_self_drawn" if a else "neither_self_drawn"
+                          w.writerow(r)
+                          for scope in ("all",str(season)):
+                              for mode in ("all_decisions","first_per_player_kyoku") if r["first_in_player_kyoku"] else ("all_decisions",):
+                                  z=agg[(scope,mode,p)];z["decisions"]+=1;z[r["classification"]]+=1;z["wait_changed"]+=bool(r["changed_wait_event"])
+                          total[r["classification"]]+=1
+                  total["kyoku_processed"]+=1
+          assert total["kyoku_processed"]==25437
+          cols=["scope","mode","player_id","name","decisions","actual_win","both_self_drawn","discarded_only_self_drawn","selected_only_self_drawn","neither_self_drawn","wait_changed"]
+          with (out/"counts.csv").open("w",encoding="utf-8-sig",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=cols);w.writeheader()
+              for scope,mode in sorted({(s,m) for s,m,p in agg}):
+                  for p in sorted(players):
+                      z=agg[(scope,mode,p)]
+                      assert sum(z[x] for x in cols[5:10])==z["decisions"]
+                      w.writerow(dict(scope=scope,mode=mode,player_id=p,name=players[p],**{x:z[x] for x in cols[4:]}))
+          m={"release":"20261128-0102-1b6bd367","database_sha256":sha256_file(db),"counts":counts,"observations":dict(total),"status":"raw_observations_only_not_final_metric","notes":"Own draws and other discards recorded separately; no inference of legal ron. All two-singleton choices retained with first-per-player-round flag and wait changes. No point calculation."}
+          (out/"manifest.json").write_text(json.dumps(m,ensure_ascii=False,indent=2))
+          print(json.dumps(m,ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chiitoi-nibuichi-observations
+          path: results/chiitoi_nibuichi/
+          retention-days: 14
