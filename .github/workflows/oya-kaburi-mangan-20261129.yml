@@ -1,0 +1,45 @@
+name: Parent mangan audit 20261129
+on:
+  push:
+    branches: [research/oya-kaburi-mangan-20261129]
+jobs:
+  calculate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fixed DB and audit
+        run: |
+          curl -fsSL --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/db.zip
+          unzip -q /tmp/db.zip -d /tmp/db
+          DB=$(find /tmp/db -name database.sqlite3)
+          echo "105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf  $DB" | sha256sum -c -
+          python scripts/rank_oya_kaburi.py "$DB"
+          python - "$DB" <<'PY'
+          import sqlite3,sys,json
+          c=sqlite3.connect(sys.argv[1])
+          assert c.execute('select count(*) from game').fetchone()[0]==2084
+          assert c.execute('select count(*) from kyoku').fetchone()[0]==25437
+          rows=c.execute("""
+          WITH hits AS (
+          SELECT e.kyoku_id,a.agari_points
+          FROM event e JOIN agari_event a ON a.event_id=e.id
+          JOIN kyoku k ON k.id=e.kyoku_id
+          WHERE e.type='tsumo' AND a.actor_player_id<>k.oya_player_id
+          )
+          SELECT p.name,count(*),count(h.kyoku_id),
+          sum(case when h.agari_points>=8000 then 1 else 0 end),
+          sum(case when h.agari_points>=12000 then 1 else 0 end),
+          sum(case when h.agari_points>=8000 then h.agari_points/2 else 0 end)
+          FROM kyoku k JOIN player p ON p.id=k.oya_player_id
+          LEFT JOIN hits h ON h.kyoku_id=k.id
+          GROUP BY p.id
+          """).fetchall()
+          assert sum(x[1] for x in rows)==25437
+          N=sum(x[1] for x in rows); K=sum(x[2] for x in rows); M=sum(x[3] for x in rows)
+          def fmt(x):
+              n,o,k,m,h,l=x
+              return dict(name=n,parent_rounds=o,kaburi=k,mangan=m,haneman=h,loss=l,rate=100*m/o,conditional_rate=100*m/k if k else None,index=100*(m/o)/(M/N),rank=1+sum(y[3]*o>m*y[1] for y in rows),conditional_rank=1+sum(y[2]>0 and y[3]*k>m*y[2] for y in rows),count_rank=1+sum(y[3]>m for y in rows))
+          print('MANGAN_SUMMARY',json.dumps(dict(players=len(rows),parent_rounds=N,kaburi=K,mangan=M,rate=100*M/N,conditional_rate=100*M/K),ensure_ascii=False))
+          print('HAGIWARA',json.dumps([fmt(x) for x in rows if x[0]=='萩原聖人'],ensure_ascii=False))
+          print('MANGAN_ALL',json.dumps([fmt(x) for x in sorted(rows,key=lambda y:-y[3]/y[1])],ensure_ascii=False))
+          PY
