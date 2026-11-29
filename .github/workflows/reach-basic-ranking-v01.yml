@@ -1,0 +1,30 @@
+name: 基本リーチランキング検証
+on:
+  push:
+    branches: [research/reach-common-20261129]
+    paths:
+      - 'scripts/rank_reach_basic_v01.py'
+      - '.github/workflows/reach-basic-ranking-v01.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rank:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-basic-v01
+          run-id: 46247287765
+          github-token: ${{ github.token }}
+          path: /tmp/reach02
+      - run: python -u scripts/rank_reach_basic_v01.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reach-basic-ranking-v01
+          path: results/reach_basic_ranking/
+          retention-days: 30
