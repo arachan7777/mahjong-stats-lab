@@ -1,0 +1,127 @@
+name: 七対子二択・残存枚数追加抽出
+on:
+  push:
+    branches: [research/chiitoi-nibuichi-20261128]
+    paths: ['.github/workflows/chiitoi-nibuichi-inventory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: chiitoi-nibuichi-deduplicated
+          run-id: 46241314857
+          github-token: ${{ github.token }}
+          path: input
+      - name: Reuse approved inventory and replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install mahjong==1.4.0
+          curl --fail --location --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/chiitoi.zip
+          python - <<'PY'
+          import shutil, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile('/tmp/chiitoi.zip') as z:
+              xs=[x for x in z.infolist() if not x.is_dir() and Path(x.filename).suffix.lower() in ('.sqlite3','.sqlite','.db','.db3')]
+              assert len(xs)==1
+              with z.open(xs[0]) as s,open('/tmp/chiitoi.sqlite3','wb') as d:shutil.copyfileobj(s,d)
+          PY
+          python - <<'PY'
+          import csv,json,sys,collections,pathlib,hashlib
+          sys.path.insert(0,"scripts")
+          from dontsuka_v026_6_core import Inventory,remaining,sign
+          from dontsuka_v026_2a_audit import events
+          from dontsuka_v026_2a_replay import normal,tile
+          from dontsuka_v026_extract import connect_readonly,sha256_file
+          P=pathlib.Path
+          db=P("/tmp/chiitoi.sqlite3")
+          assert sha256_file(db)=="105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf"
+          c=connect_readonly(db)
+          assert [r[0] for r in c.execute("PRAGMA quick_check")]==["ok"]
+          assert {t:c.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("game","kyoku","event")}=={"game":2084,"kyoku":25437,"event":2779703}
+          with P("input/deduplicated_decisions.csv").open(encoding="utf-8-sig") as f: rows=list(csv.DictReader(f))
+          audit=json.loads(P("input/audit.json").read_text())
+          assert audit["source_run"]==46240678661 and audit["unique_player_kyoku"]==len(rows)==2281
+          assert len({(r["kyoku_id"],r["player_id"]) for r in rows})==len(rows)
+          by=collections.defaultdict(dict)
+          for r in rows:by[int(r["kyoku_id"])][int(r["event_id"])]=r
+          extra="selected_visible discarded_visible selected_unseen discarded_unseen visible_diff unseen_diff visible_class unseen_class selected_prior_own_discard discarded_prior_own_discard choice_draw_count choice_discard_count riichi_declared riichi_accepted_in_round".split()
+          out=P("output");out.mkdir()
+          found=[];examples={};counts=collections.Counter()
+          for ky,targets in sorted(by.items()):
+              rp=Inventory();history=collections.defaultdict(set)
+              accepted={r[0] for r in c.execute("SELECT r.actor_player_id FROM reach_event r JOIN event e ON e.id=r.event_id WHERE e.kyoku_id=? AND r.is_accepted=1",(ky,))}
+              todo=set(targets)
+              for e in events(c,ky):
+                  k=e["type"];p=e.get("actor");eid=e["id"]
+                  if k in ("ron","tsumo","ryukyoku"):continue
+                  if eid in targets:
+                      r=targets[eid];a,b=r["selected"],r["discarded"]
+                      assert k=="discard" and p==int(r["player_id"]) and normal(tile(e["tile"]))==b
+                      h=collections.Counter(normal(x) for x in rp.hands[p])
+                      assert len(rp.hands[p])==14 and not rp.melds[p] and collections.Counter(h.values())=={2:6,1:2} and h[a]==h[b]==1
+                      pub,priv,known=rp.snapshot()
+                      av,bv=(remaining([x],pub+priv[p]) for x in (a,b))
+                      au,bu=(remaining([x],known) for x in (a,b))
+                      assert 0<=au<=av<=3 and 0<=bu<=bv<=3
+                      r.update(selected_visible=av,discarded_visible=bv,selected_unseen=au,discarded_unseen=bu,visible_diff=av-bv,unseen_diff=au-bu,visible_class=sign(av-bv),unseen_class=sign(au-bu),selected_prior_own_discard=int(a in history[p]),discarded_prior_own_discard=int(b in history[p]),choice_draw_count=rp.draws[p],choice_discard_count=rp.discards[p]+1,riichi_declared=int(bool(e["declaration"])),riichi_accepted_in_round=int(p in accepted))
+                      assert int(r["declaration"])==r["riichi_declared"]
+                      rp.step(e)
+                      pub2,priv2,known2=rp.snapshot()
+                      assert known2==known and pub2+priv2[p]==pub+priv[p]
+                      found.append(r);todo.remove(eid)
+                      examples.setdefault((r["visible_class"],r["unseen_class"]),r.copy())
+                  else:rp.step(e)
+                  if k=="discard":history[p].add(normal(tile(e["tile"])))
+                  if not todo:break
+              assert not todo,(ky,todo)
+          assert len(found)==2281 and {r["event_id"] for r in found}=={r["event_id"] for r in rows}
+          with (out/"decisions_enriched.csv").open("w",encoding="utf-8-sig",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(found)
+          fields=["scope","player_id","name","basis","class","n","actual_win","both_self_drawn","selected_only_self_drawn","discarded_only_self_drawn","neither_self_drawn","rate"]
+          agg=collections.defaultdict(collections.Counter)
+          for r in found:
+              for scope in ("all",r["season"]):
+                  for pid,name in (("all","全選手"),(r["player_id"],r["name"])):
+                      for basis in ("visible","unseen"):
+                          for cl in (r[basis+"_class"],):
+                              z=agg[(scope,pid,name,basis,cl)];z["n"]+=1;z[r["classification"]]+=1
+          with (out/"classified_counts.csv").open("w",encoding="utf-8-sig",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=fields);w.writeheader()
+              for key,z in sorted(agg.items()):
+                  assert sum(z[k] for k in fields[6:11])==z["n"]
+                  rr=dict(zip(fields[:5],key));rr.update({k:z[k] for k in fields[5:11]});rr["rate"]=100*z["discarded_only_self_drawn"]/z["n"];w.writerow(rr)
+                  if key[0] in ("all","2026") and key[1]=="all":print("GROUP",json.dumps(rr,ensure_ascii=False))
+          for basis in ("visible","unseen"):
+              assert sum(z["n"] for key,z in agg.items() if key[0]=="all" and key[1]=="all" and key[3]==basis)==2281
+              assert sum(z["discarded_only_self_drawn"] for key,z in agg.items() if key[0]=="all" and key[1]=="all" and key[3]==basis)==141
+          for r in found:
+              counts["wait_changed"]+=bool(r["changed_wait_event"])
+              counts["riichi_declared"]+=r["riichi_declared"]
+              counts["selected_visible_zero"]+=r["selected_visible"]==0
+              counts["discarded_visible_zero"]+=r["discarded_visible"]==0
+              counts["selected_unseen_zero"]+=r["selected_unseen"]==0
+              counts["discarded_unseen_zero"]+=r["discarded_unseen"]==0
+              counts["discarded_prior_own_discard"]+=r["discarded_prior_own_discard"]
+              counts["selected_prior_own_discard"]+=r["selected_prior_own_discard"]
+              counts["comparison_disagree"]+=r["visible_class"]!=r["unseen_class"]
+          m={"release":"20261128-0102-1b6bd367","db_sha256":sha256_file(db),"source_run":46241314857,"source_rows":len(rows),"matched":len(found),"unique_kyoku":len(by),"duplicate_keys":0,"inventory_reconciliation":"passed before and after every choice","counts":dict(counts),"unseen_definition":"unexposed wall including dead wall and unknown ura indicators; other players hands excluded","classification":"unchanged provisional self-draw observations; not legal ron"}
+          (out/"audit.json").write_text(json.dumps(m,ensure_ascii=False,indent=2))
+          (out/"examples.json").write_text(json.dumps(list(examples.values()),ensure_ascii=False,indent=2))
+          print("AUDIT",json.dumps(m,ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chiitoi-nibuichi-inventory
+          path: output/
+          retention-days: 30
