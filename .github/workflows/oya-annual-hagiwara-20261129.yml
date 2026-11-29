@@ -1,0 +1,77 @@
+name: Hagiwara parent outcomes by season 20261129
+on:
+  push:
+    branches: [research/oya-annual-hagiwara-20261129]
+jobs:
+  calculate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fixed DB and annual audit
+        run: |
+          curl -fsSL --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/db.zip
+          unzip -q /tmp/db.zip -d /tmp/db
+          DB=$(find /tmp/db -name database.sqlite3)
+          echo "105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf  $DB" | sha256sum -c -
+          python - "$DB" <<'PY'
+          import sqlite3,sys,json
+          from collections import Counter,defaultdict
+          from fractions import Fraction
+          from pathlib import Path
+          c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+          assert c.execute('pragma quick_check').fetchone()[0]=='ok'
+          assert c.execute('select count(*) from game').fetchone()[0]==2084
+          assert c.execute('select count(*) from kyoku').fetchone()[0]==25437
+          orig=Path('sql/oya_kaburi_rate_index_v01.sql').read_text()
+          rounds=c.execute("""select k.id,k.oya_player_id,p.name,ls.start_year from kyoku k
+          join player p on p.id=k.oya_player_id
+          join game g on g.id=k.game_id join season_stage ss on ss.id=g.season_stage_id
+          join league_season ls on ls.id=ss.league_season_id""").fetchall()
+          wins=defaultdict(list)
+          for k,t,w,l,points in c.execute("select e.kyoku_id,e.type,a.actor_player_id,a.target_player_id,a.agari_points from event e join agari_event a on a.event_id=e.id"):
+              assert t in ('ron','tsumo')
+              wins[k].append((t,w,l,points))
+          reach=set(c.execute("select e.kyoku_id,r.actor_player_id from reach_event r join event e on e.id=r.event_id where r.is_accepted=1"))
+          draws=set(x[0] for x in c.execute("select kyoku_id from event where type='ryukyoku'"))
+          d=defaultdict(Counter)
+          for k,p,n,y in rounds:
+              a=wins[k]
+              assert len(a)<=1,(k,a)
+              if not a:
+                  assert k in draws,k
+                  cat='draw'
+              else:
+                  t,w,l,pts=a[0]
+                  cat='win' if w==p else 'kaburi' if t=='tsumo' else 'deal_in' if l==p else 'side_ron'
+              for key in [(y,n),(y,'ALL'),('TOTAL',n),('TOTAL','ALL')]:
+                  x=d[key];x['n']+=1;x['reach']+=(k,p) in reach;x[cat]+=1
+                  if cat=='kaburi':
+                      x['mangan']+=pts>=8000
+                      x['haneman']+=pts>=12000
+          keys=['win','deal_in','kaburi','side_ron','draw']
+          for x in d.values():
+              assert sum(x[k] for k in keys)==x['n']
+          years=sorted(set(x[3] for x in rounds))
+          target='萩原聖人'
+          for y in years+['TOTAL']:
+              sql=orig if y=='TOTAL' else orig.replace('NULL AS start_year',str(y)+' AS start_year')
+              baseline={x[1]:(x[2],x[3],x[6]) for x in c.execute(sql)}
+              for n,(nn,kk,loss) in baseline.items():
+                  x=d[y,n]
+                  assert (x['n'],x['kaburi'])==(nn,kk),(y,n,x,nn,kk)
+                  x['loss']=loss
+              league=d[y,'ALL'];league['loss']=sum(x[2] for x in baseline.values())
+              assert sum(x[0] for x in baseline.values())==league['n']
+              assert sum(x[1] for x in baseline.values())==league['kaburi']
+              if target not in baseline:continue
+              x=d[y,target]
+              def stats(a):
+                  return dict(counts=dict(a),pct={k:round(100*a[k]/a['n'],6) for k in keys+['reach','mangan','haneman']},mangan_cond=round(100*a['mangan']/a['kaburi'],6) if a['kaburi'] else None,avg_loss=a['loss']/a['kaburi'] if a['kaburi'] else None,expected_loss=a['loss']/a['n'])
+              def rank(k,denom):
+                  if not x[denom]:return None
+                  return 1+sum(Fraction(d[y,n][k],d[y,n][denom])>Fraction(x[k],x[denom]) for n in baseline if d[y,n][denom])
+              print('ANNUAL',json.dumps(dict(year=y,players=len(baseline),hagi=stats(x),league=stats(league),rank_kaburi=rank('kaburi','n'),rank_mangan=rank('mangan','n'),rank_cond=rank('mangan','kaburi')),ensure_ascii=False))
+          assert tuple(d['TOTAL',target][k] for k in ['n','win','deal_in','kaburi','side_ron','draw','reach','mangan','haneman'])==(722,142,93,205,132,150,209,127,41)
+          assert (d['TOTAL','ALL']['n'],d['TOTAL','ALL']['kaburi'],d['TOTAL','ALL']['loss'])==(25437,6233,21337700)
+          print('AUDIT_OK all annual and overall original SQL counts match')
+          PY
