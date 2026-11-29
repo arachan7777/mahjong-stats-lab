@@ -1,0 +1,42 @@
+name: SQL09 個別牌種28行照合
+on:
+  push:
+    branches: [research/reach-common-20261129]
+    paths:
+      - 'scripts/audit_reach09_variants_v01.py'
+      - '.github/workflows/reach09-variant-audit.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-garakuta-v01
+          run-id: 46250810395
+          github-token: ${{ github.token }}
+          path: /tmp/reach06
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-high-value-v01
+          run-id: 46268304273
+          github-token: ${{ github.token }}
+          path: /tmp/reach09
+      - run: |
+          curl -fL --retry 3 'https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip' -o /tmp/database.zip
+          python - <<'PY'
+          import zipfile,shutil
+          with zipfile.ZipFile('/tmp/database.zip') as z:
+              files=[x for x in z.infolist() if not x.is_dir() and x.filename.endswith(('.sqlite3','.sqlite','.db'))]
+              assert len(files)==1
+              with z.open(files[0]) as s,open('/tmp/ml.sqlite3','wb') as d:shutil.copyfileobj(s,d)
+          PY
+      - run: python -u scripts/audit_reach09_variants_v01.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reach09-variant-audit
+          path: results/reach09_audit/
+          retention-days: 30
