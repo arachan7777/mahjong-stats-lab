@@ -1,0 +1,41 @@
+name: Parent kaburi expected loss 20261129
+on:
+  push:
+    branches: [research/oya-kaburi-mangan-20261129]
+    paths: ['.github/workflows/oya-kaburi-expected-20261129.yml']
+jobs:
+  calculate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Calculate expected loss from verified existing SQL
+        run: |
+          curl -fsSL --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/db.zip
+          unzip -q /tmp/db.zip -d /tmp/db
+          DB=$(find /tmp/db -name database.sqlite3)
+          echo "105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf  $DB" | sha256sum -c -
+          python scripts/rank_oya_kaburi.py "$DB"
+          python - "$DB" <<'PY'
+          import sqlite3,sys,json,statistics
+          from fractions import Fraction
+          from pathlib import Path
+          c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+          assert c.execute('select count(*) from game').fetchone()[0]==2084
+          c.row_factory=sqlite3.Row
+          rows=[dict(x) for x in c.execute(Path('sql/oya_kaburi_rate_index_v01.sql').read_text())]
+          assert len(rows)==56
+          N=sum(x['oya_kyoku_count'] for x in rows); K=sum(x['kaburi_count'] for x in rows); L=sum(x['kaburi_total_loss_points'] for x in rows)
+          assert (N,K,L)==(25437,6233,21337700)
+          for r in rows:
+              n=r['oya_kyoku_count']; k=r['kaburi_count']; l=r['kaburi_total_loss_points']
+              r['expected_loss']=l/n
+              assert abs((k/n)*(l/k)-l/n)<1e-9
+              r['index']=100*(l/n)/(L/N)
+          rows.sort(key=lambda r: -Fraction(r['kaburi_total_loss_points'],r['oya_kyoku_count']))
+          for r in rows:
+              r['rank']=1+sum(Fraction(t['kaburi_total_loss_points'],t['oya_kyoku_count'])>Fraction(r['kaburi_total_loss_points'],r['oya_kyoku_count']) for t in rows)
+          print('EXPECTED_LEAGUE',json.dumps(dict(n=N,k=K,loss=L,rate=100*K/N,avg=L/K,expected=L/N),ensure_ascii=False))
+          print('EXPECTED_TOP',json.dumps(rows[:5],ensure_ascii=False))
+          print('EXPECTED_BOTTOM',json.dumps(rows[-5:],ensure_ascii=False))
+          print('EXPECTED_ALL',json.dumps(rows,ensure_ascii=False))
+          PY
