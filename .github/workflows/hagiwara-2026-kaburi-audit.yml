@@ -1,0 +1,42 @@
+name: Hagiwara 2026 parent kaburi independent audit
+on:
+  push:
+    branches: [research/oya-annual-hagiwara-20261129]
+    paths: ['.github/workflows/hagiwara-2026-kaburi-audit.yml']
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read fixed database and cross-check
+        run: |
+          curl -fsSL --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/db.zip
+          unzip -q /tmp/db.zip -d /tmp/db
+          DB=$(find /tmp/db -name database.sqlite3)
+          echo "105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf  $DB" | sha256sum -c -
+          python - "$DB" <<'PY'
+          import sqlite3,sys,json
+          from collections import Counter,defaultdict
+          c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+          c.row_factory=sqlite3.Row
+          for t in ['game','kyoku','game_player_result','kyoku_player_result','agari_event','player','season_stage','league_season']:
+              print('SCHEMA',t,[x['name'] for x in c.execute('pragma table_info('+t+')')])
+          print('PLAYER',[dict(x) for x in c.execute("select * from player where name like '%萩原%'")])
+          print('DB_COUNTS',c.execute('select count(*) from game').fetchone()[0],c.execute('select count(*) from kyoku').fetchone()[0])
+          rows=c.execute("""select k.*,g.id as gid,p.name as parent_name from kyoku k join game g on g.id=k.game_id join season_stage ss on ss.id=g.season_stage_id join league_season ls on ls.id=ss.league_season_id join player p on p.id=k.oya_player_id where ls.start_year=2026 and p.name='萩原聖人' order by g.id,k.id""").fetchall()
+          result=defaultdict(Counter)
+          for k in rows:
+              a=[dict(x) for x in c.execute("select e.type,a.actor_player_id,a.target_player_id,a.agari_points,p.name as winner from event e join agari_event a on a.event_id=e.id join player p on p.id=a.actor_player_id where e.kyoku_id=?",(k['id'],))]
+              assert len(a)<=1
+              hit=bool(a and a[0]['type']=='tsumo' and a[0]['actor_player_id']!=k['oya_player_id'])
+              result[k['gid']]['parent']+=1
+              result[k['gid']]['kaburi']+=hit
+              print('ROUND',json.dumps(dict(round=dict(k),agari=a,kaburi=hit),ensure_ascii=False))
+          for gid,x in result.items():
+              print('GAME',json.dumps(dict(game=dict(c.execute('select * from game where id=?',(gid,)).fetchone()),counts=dict(x)),ensure_ascii=False))
+          q="""select count(*) from kyoku k join game g on g.id=k.game_id join season_stage ss on ss.id=g.season_stage_id join league_season ls on ls.id=ss.league_season_id join player p on p.id=k.oya_player_id where ls.start_year=2026 and p.name='萩原聖人'"""
+          independent=c.execute(q+" and exists(select 1 from event e join agari_event a on a.event_id=e.id where e.kyoku_id=k.id and e.type='tsumo' and a.actor_player_id<>k.oya_player_id)").fetchone()[0]
+          n=c.execute(q).fetchone()[0]
+          assert n==len(rows) and independent==sum(x['kaburi'] for x in result.values())
+          print('AUDIT_RESULT',json.dumps(dict(n=n,kaburi=independent,games=len(result),pct=100*independent/n),ensure_ascii=False))
+          PY
