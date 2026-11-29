@@ -1,0 +1,71 @@
+name: Parent round outcomes 20261129
+on:
+  push:
+    branches: [research/oya-outcomes-20261129]
+jobs:
+  calculate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fixed DB and outcome comparison
+        run: |
+          curl -fsSL --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/db.zip
+          unzip -q /tmp/db.zip -d /tmp/db
+          DB=$(find /tmp/db -name database.sqlite3)
+          echo "105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf  $DB" | sha256sum -c -
+          python - "$DB" <<'PY'
+          import sqlite3,sys,json,math,statistics
+          from collections import Counter,defaultdict
+          from fractions import Fraction
+          from pathlib import Path
+          c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+          assert c.execute('pragma quick_check').fetchone()[0]=='ok'
+          assert c.execute('select count(*) from game').fetchone()[0]==2084
+          assert c.execute('select count(*) from kyoku').fetchone()[0]==25437
+          orig=[x for x in c.execute(Path('sql/oya_kaburi_rate_index_v01.sql').read_text())]
+          baseline={x[1]:(x[2],x[3]) for x in orig}
+          assert len(baseline)==56
+          rounds=c.execute('select k.id,k.oya_player_id,p.name from kyoku k join player p on p.id=k.oya_player_id').fetchall()
+          wins=defaultdict(list)
+          for k,t,w,l in c.execute("select e.kyoku_id,e.type,a.actor_player_id,a.target_player_id from event e join agari_event a on a.event_id=e.id"):
+              assert t in ('ron','tsumo'),(k,t)
+              wins[k].append((t,w,l))
+          reach=set(c.execute("select e.kyoku_id,r.actor_player_id from reach_event r join event e on e.id=r.event_id where r.is_accepted=1"))
+          draws=Counter()
+          for k,t in c.execute("select kyoku_id,type from event where type in ('ryukyoku','draw','abortive_draw')"):
+              draws[k]+=1
+          print('EVENT_TYPES',c.execute('select type,count(*) from event group by type').fetchall())
+          d=defaultdict(Counter);missing=[]
+          for k,p,n in rounds:
+              a=wins[k]
+              assert len(a)<=1,(k,a)
+              d[n]['n']+=1
+              d[n]['reach']+=(k,p) in reach
+              if not a:
+                  cat='draw'
+                  if not draws[k]:missing.append(k)
+              else:
+                  t,w,l=a[0]
+                  cat='win' if w==p else 'kaburi' if t=='tsumo' else 'deal_in' if l==p else 'side_ron'
+                  if cat=='win':d[n]['win_'+t]+=1
+              d[n][cat]+=1
+          print('NO_AGARI_NO_DRAW_EVENT',len(missing),missing[:10])
+          assert not missing
+          keys=['win','deal_in','kaburi','side_ron','draw']
+          for n,x in d.items():
+              assert sum(x[k] for k in keys)==x['n']
+              assert (x['n'],x['kaburi'])==baseline[n],(n,x,baseline[n])
+          assert sum(x['n'] for x in d.values())==25437
+          order=sorted(d,key=lambda n:Fraction(d[n]['kaburi'],d[n]['n']))
+          def summary(names):
+              a=Counter()
+              for n in names:a.update(d[n])
+              return dict(counts=dict(a),pct={k:round(100*a[k]/a['n'],4) for k in keys+['reach','win_ron','win_tsumo']})
+          print('LEAGUE',json.dumps(summary(order),ensure_ascii=False))
+          print('LOW10',json.dumps(dict(names=order[:10],**summary(order[:10])),ensure_ascii=False))
+          print('HIGH10',json.dumps(dict(names=order[-10:],**summary(order[-10:])),ensure_ascii=False))
+          print('LOW10_100',json.dumps(dict(names=[n for n in order if d[n]['n']>=100][:10],**summary([n for n in order if d[n]['n']>=100][:10])),ensure_ascii=False))
+          print('HIGH10_100',json.dumps(dict(names=[n for n in order if d[n]['n']>=100][-10:],**summary([n for n in order if d[n]['n']>=100][-10:])),ensure_ascii=False))
+          print('CORRELATION',json.dumps({k:statistics.correlation([d[n]['kaburi']/d[n]['n'] for n in order],[d[n][k]/d[n]['n'] for n in order]) for k in keys+['reach']},ensure_ascii=False))
+          print('ALL',json.dumps([dict(name=n,**summary([n])) for n in order],ensure_ascii=False))
+          PY
