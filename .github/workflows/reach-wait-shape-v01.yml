@@ -1,0 +1,58 @@
+name: 待ち形別リーチ成就率 SQL08 検証
+on:
+  push:
+    branches: [research/reach-common-20261129]
+    paths:
+      - 'sql/reach_wait_shape_v01.sql'
+      - 'scripts/validate_reach_wait_shape_v01.py'
+      - '.github/workflows/reach-wait-shape-v01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-common-v01
+          run-id: 46243720865
+          github-token: ${{ github.token }}
+          path: /tmp/reach01
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-garakuta-v01
+          run-id: 46250810395
+          github-token: ${{ github.token }}
+          path: /tmp/reach06
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-pure-garakuta-v01
+          run-id: 46252417686
+          github-token: ${{ github.token }}
+          path: /tmp/reach07
+      - name: 固定版DB取得
+        run: |
+          curl -fL --retry 3 'https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip' -o /tmp/database.zip
+          python - <<'PY'
+          import zipfile,shutil
+          with zipfile.ZipFile('/tmp/database.zip') as z:
+              files=[x for x in z.infolist() if not x.is_dir() and x.filename.endswith(('.sqlite3','.sqlite','.db'))]
+              assert len(files)==1,files
+              with z.open(files[0]) as src,open('/tmp/ml.sqlite3','wb') as dst: shutil.copyfileobj(src,dst)
+          PY
+      - name: SQL08実行
+        run: python -u scripts/validate_reach_wait_shape_v01.py /tmp/ml.sqlite3 /tmp/reach01 /tmp/reach06 /tmp/reach07
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reach-wait-shape-v01
+          path: results/reach08/
+          if-no-files-found: warn
+          retention-days: 14
