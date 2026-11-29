@@ -1,0 +1,76 @@
+name: 七対子二択・重複除去監査
+on:
+  push:
+    branches: [research/chiitoi-nibuichi-20261128]
+    paths: ['.github/workflows/chiitoi-nibuichi-dedup.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  dedup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: chiitoi-nibuichi-observations
+          run-id: 46240678661
+          github-token: ${{ github.token }}
+          path: input
+      - name: Verify and deduplicate
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv, json, collections, pathlib, statistics
+          from fractions import Fraction
+          p=pathlib.Path("input")
+          m=json.loads((p/"manifest.json").read_text())
+          assert m["database_sha256"]=="105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf"
+          assert m["counts"]=={"game":2084,"kyoku":25437,"event":2779703}
+          with (p/"decisions.csv").open(encoding="utf-8-sig") as f: rows=list(csv.DictReader(f))
+          with (p/"counts.csv").open(encoding="utf-8-sig") as f: prior=list(csv.DictReader(f))
+          classes=["actual_win","both_self_drawn","selected_only_self_drawn","discarded_only_self_drawn","neither_self_drawn"]
+          assert len(rows)==9199 and len({r["event_id"] for r in rows})==len(rows)
+          assert collections.Counter(r["classification"] for r in rows)=={k:m["observations"][k] for k in classes}
+          first={}
+          for r in sorted(rows,key=lambda r:int(r["event_order"])):
+              key=(r["game_id"],r["kyoku_id"],r["player_id"])
+              first.setdefault(key,r)
+          clean=list(first.values())
+          assert {r["event_id"] for r in clean}=={r["event_id"] for r in rows if r["first_in_player_kyoku"]=="1"}
+          assert len(clean)==len({(r["kyoku_id"],r["player_id"]) for r in clean})
+          out=pathlib.Path("output");out.mkdir()
+          with (out/"deduplicated_decisions.csv").open("w",encoding="utf-8-sig",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(clean)
+          allstats={}
+          people={r["player_id"]:r["name"] for r in prior if r["scope"]=="all"}
+          for scope in ("all","2026"):
+              rr=[r for r in clean if scope=="all" or r["season"]==scope]
+              a=collections.defaultdict(collections.Counter)
+              for r in rr:
+                  z=a[r["player_id"]];z[r["classification"]]+=1;z["wait_changed"]+=bool(r["changed_wait_event"]);z["n"]+=1
+              for r in prior:
+                  if r["scope"]!=scope or r["mode"]!="first_per_player_kyoku":continue
+                  z=a[r["player_id"]]
+                  assert int(r["decisions"])==z["n"] and all(int(r[k])==z[k] for k in classes+["wait_changed"]),r
+              result=[]
+              for pid,name in people.items():
+                  z=a[pid];n=z["n"];bad=z["discarded_only_self_drawn"];dec=n-z["neither_self_drawn"]
+                  result.append(dict(player_id=pid,name=name,n=n,**{k:z[k] for k in classes+["wait_changed"]},rate=100*bad/n if n else None,decided_n=dec,decided_rate=100*bad/dec if dec else None))
+              result.sort(key=lambda r:(r["n"]>0,Fraction(r["discarded_only_self_drawn"],r["n"]) if r["n"] else -1),reverse=True)
+              with (out/f"ranking_{scope}.csv").open("w",encoding="utf-8-sig",newline="") as f:
+                  w=csv.DictWriter(f,fieldnames=list(result[0]));w.writeheader();w.writerows(result)
+              stats=collections.Counter(r["classification"] for r in rr)
+              allstats[scope]={"n":len(rr),"classes":dict(stats),"wait_changed":sum(bool(r["changed_wait_event"]) for r in rr),"players":sum(r["n"]>0 for r in result)}
+              print("SUMMARY",scope,json.dumps(allstats[scope],ensure_ascii=False))
+              if scope=="all":
+                  for r in result:print("RANK",json.dumps(r,ensure_ascii=False,separators=(",",":")))
+          audit={"source_run":46240678661,"source_rows":len(rows),"unique_player_kyoku":len(clean),"removed":len(rows)-len(clean),"duplicate_keys_after":0,"first_flag_and_prior_counts_match":True,"scopes":allstats,"classification":"provisional own-draw observations; not legal ron simulation; all actual wins safe"}
+          (out/"audit.json").write_text(json.dumps(audit,ensure_ascii=False,indent=2))
+          print("AUDIT",json.dumps(audit,ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chiitoi-nibuichi-deduplicated
+          path: output/
+          retention-days: 30
