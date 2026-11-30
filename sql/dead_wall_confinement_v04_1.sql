@@ -1,0 +1,106 @@
+-- 第11・11B指標 SQL v0.4.1（実装訂正版）：共通判定原典v1.0（2026-11-30）
+-- 流局時最終待ちの未公開王牌残存枚数が主指標。公開表ドラ・カンドラ表示牌を除外。
+-- 旧v0.3の物理王牌枚数は検証参照専用。分母と観測時点は維持。
+WITH
+params AS (SELECT NULL AS start_year, NULL AS stage),
+selected_games AS MATERIALIZED (
+  SELECT g.id AS game_id
+  FROM game g
+  JOIN season_stage ss ON ss.id=g.season_stage_id
+  JOIN league_season ls ON ls.id=ss.league_season_id
+  CROSS JOIN params cfg
+  WHERE (cfg.start_year IS NULL OR ls.start_year=cfg.start_year)
+    AND (cfg.stage IS NULL OR ss.stage=cfg.stage)
+),
+exhaustive_draws AS MATERIALIZED (
+  SELECT e.kyoku_id,e.id AS ryukyoku_event_id,e.event_order AS ryukyoku_order
+  FROM ryukyoku_event r
+  JOIN event e ON e.id=r.event_id AND e.type='ryukyoku'
+  JOIN kyoku k ON k.id=e.kyoku_id
+  JOIN selected_games sg ON sg.game_id=k.game_id
+),
+final_tenpai AS MATERIALIZED (
+  SELECT ed.kyoku_id,ed.ryukyoku_event_id,ed.ryukyoku_order,
+         rp.player_id,
+         CASE WHEN EXISTS (
+           SELECT 1
+           FROM reach_event re
+           JOIN event ree ON ree.id=re.event_id
+           WHERE ree.kyoku_id=ed.kyoku_id
+             AND ree.event_order<=ed.ryukyoku_order
+             AND re.actor_player_id=rp.player_id
+             AND re.is_accepted=1
+         ) THEN 'reach'
+         WHEN EXISTS (
+           SELECT 1 FROM chi_event c JOIN event ce ON ce.id=c.event_id
+           WHERE ce.kyoku_id=ed.kyoku_id AND ce.event_order<=ed.ryukyoku_order
+             AND c.actor_player_id=rp.player_id
+         ) OR EXISTS (
+           SELECT 1 FROM pon_event c JOIN event ce ON ce.id=c.event_id
+           WHERE ce.kyoku_id=ed.kyoku_id AND ce.event_order<=ed.ryukyoku_order
+             AND c.actor_player_id=rp.player_id
+         ) OR EXISTS (
+           SELECT 1 FROM daiminkan_event c JOIN event ce ON ce.id=c.event_id
+           WHERE ce.kyoku_id=ed.kyoku_id AND ce.event_order<=ed.ryukyoku_order
+             AND c.actor_player_id=rp.player_id
+         ) OR EXISTS (
+           SELECT 1 FROM shominkan_event c JOIN event ce ON ce.id=c.event_id
+           WHERE ce.kyoku_id=ed.kyoku_id AND ce.event_order<=ed.ryukyoku_order
+             AND c.actor_player_id=rp.player_id
+         ) THEN 'open_tenpai'
+         ELSE 'menzen_dama' END AS tenpai_status
+  FROM exhaustive_draws ed
+  JOIN ryukyoku_player rp
+    ON rp.ryukyoku_event_id=ed.ryukyoku_event_id
+   AND rp.is_tenpai=1
+),
+per_tenpai AS MATERIALIZED (
+ SELECT ft.kyoku_id,ft.player_id,ft.tenpai_status,
+        pts.available_tile_count AS dead_wall_wait_tiles,
+        pts.dora_indicator_tile_count AS dead_wall_wait_indicators
+ FROM final_tenpai ft
+ JOIN player_tenpai_state pts
+   ON pts.event_id=ft.ryukyoku_event_id AND pts.player_id=ft.player_id
+),
+status_rows AS (
+  SELECT player_id,tenpai_status,
+         COUNT(*) AS final_tenpai_count,
+         SUM(CASE WHEN dead_wall_wait_tiles>0 THEN 1 ELSE 0 END)
+           AS dead_wall_confinement_count,
+         SUM(dead_wall_wait_tiles) AS dead_wall_wait_tiles,
+         SUM(dead_wall_wait_indicators) AS dead_wall_wait_indicators
+  FROM per_tenpai
+  GROUP BY player_id,tenpai_status
+),
+all_rows AS (
+  SELECT player_id,'all' AS tenpai_status,
+         COUNT(*) AS final_tenpai_count,
+         SUM(CASE WHEN dead_wall_wait_tiles>0 THEN 1 ELSE 0 END)
+           AS dead_wall_confinement_count,
+         SUM(dead_wall_wait_tiles) AS dead_wall_wait_tiles,
+         SUM(dead_wall_wait_indicators) AS dead_wall_wait_indicators
+  FROM per_tenpai
+  GROUP BY player_id
+),
+results AS (
+  SELECT * FROM all_rows
+  UNION ALL
+  SELECT * FROM status_rows
+)
+SELECT p.id AS player_id,p.name AS player_name,r.tenpai_status,
+       r.final_tenpai_count,r.dead_wall_confinement_count,
+       ROUND(100.0*r.dead_wall_confinement_count/
+             NULLIF(r.final_tenpai_count,0),4) AS dead_wall_confinement_rate_pct,
+       r.dead_wall_wait_tiles,
+       ROUND(1.0*r.dead_wall_wait_tiles/
+             NULLIF(r.final_tenpai_count,0),4) AS dead_wall_tiles_per_tenpai,
+       ROUND(1.0*r.dead_wall_wait_tiles/
+             NULLIF(r.dead_wall_confinement_count,0),4)
+         AS dead_wall_tiles_per_confined_tenpai,
+       r.dead_wall_wait_indicators,
+       r.dead_wall_wait_tiles AS dead_wall_wait_tiles_excluding_indicators,
+       r.dead_wall_wait_tiles+r.dead_wall_wait_indicators AS physical_dead_wall_wait_tiles_reference
+FROM results r
+JOIN player p ON p.id=r.player_id
+ORDER BY p.name,
+         CASE r.tenpai_status WHEN 'all' THEN 0 WHEN 'reach' THEN 1 ELSE 2 END;
