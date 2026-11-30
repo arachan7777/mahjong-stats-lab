@@ -1,0 +1,68 @@
+name: 残存枚数統一 最終実装照合
+on:
+  push:
+    branches: [research/reach-common-20261129]
+    paths:
+      - 'scripts/audit_wall_v10_implementation.py'
+      - '.github/workflows/wall-v10-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-common-v01
+          run-id: 46243720865
+          github-token: ${{ github.token }}
+          path: /tmp/wall-audit/01
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-garakuta-v01
+          run-id: 46250810395
+          github-token: ${{ github.token }}
+          path: /tmp/wall-audit/06
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-battle-wait-v01
+          run-id: 46249997834
+          github-token: ${{ github.token }}
+          path: /tmp/wall-audit/04
+      - uses: actions/download-artifact@v4
+        with:
+          name: reach-wall-v10
+          run-id: 46388561444
+          github-token: ${{ github.token }}
+          path: /tmp/wall-audit/wall
+      - uses: actions/download-artifact@v4
+        with:
+          name: dead-wall-v041
+          run-id: 46389170648
+          github-token: ${{ github.token }}
+          path: /tmp/wall-audit/dead
+      - name: 固定版DB取得
+        run: |
+          curl -fL --retry 3 'https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip' -o /tmp/database.zip
+          python - <<'PY'
+          import zipfile,shutil
+          with zipfile.ZipFile('/tmp/database.zip') as z:
+              files=[x for x in z.infolist() if not x.is_dir() and x.filename.endswith(('.sqlite3','.sqlite','.db'))]
+              assert len(files)==1,files
+              with z.open(files[0]) as src,open('/tmp/ml.sqlite3','wb') as dst: shutil.copyfileobj(src,dst)
+          PY
+      - run: python -u scripts/audit_wall_v10_implementation.py /tmp/ml.sqlite3 /tmp/wall-audit
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wall-v10-audit
+          path: results/wall-v10-audit/
+          if-no-files-found: warn
+          retention-days: 30
