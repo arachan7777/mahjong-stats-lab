@@ -1,0 +1,37 @@
+name: 王牌幽閉 v0.4.1 独立検証
+on:
+  push:
+    branches: [research/reach-common-20261129]
+    paths:
+      - 'scripts/validate_dead_wall_v041.py'
+      - '.github/workflows/dead-wall-v0411.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 固定版DB取得
+        run: |
+          curl -fL --retry 3 'https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip' -o /tmp/database.zip
+          python - <<'PY'
+          import zipfile,shutil
+          with zipfile.ZipFile('/tmp/database.zip') as z:
+              files=[x for x in z.infolist() if not x.is_dir() and x.filename.endswith(('.sqlite3','.sqlite','.db'))]
+              assert len(files)==1,files
+              with z.open(files[0]) as src,open('/tmp/ml.sqlite3','wb') as dst: shutil.copyfileobj(src,dst)
+          PY
+      - run: python -u scripts/validate_dead_wall_v041.py /tmp/ml.sqlite3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dead-wall-v041
+          path: results/dead-wall-v041/
+          if-no-files-found: warn
+          retention-days: 30
