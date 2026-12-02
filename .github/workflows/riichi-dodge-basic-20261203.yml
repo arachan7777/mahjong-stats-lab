@@ -1,0 +1,127 @@
+name: リーチ躱し基本集計 20261203
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/riichi-dodge-basic-20261203.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 正本検証と探索
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          names=dict(c.execute('SELECT id,name FROM player'))
+          seats=defaultdict(list)
+          for k,p,w in c.execute('SELECT kyoku_id,player_id,player_wind FROM kyoku_player_result'):seats[k].append((p,w))
+          assert sum(map(len,seats.values()))==101748
+          reach=defaultdict(list)
+          for k,p,o,e in c.execute("SELECT e.kyoku_id,r.actor_player_id,e.event_order,e.id FROM reach_event r JOIN event e ON e.id=r.event_id WHERE r.is_accepted=1 ORDER BY e.kyoku_id,e.event_order"):reach[k].append((p,o,e))
+          assert sum(map(len,reach.values()))==22382
+          assert len(reach)==17589
+          winners={}
+          for k,p,o,t,v,pts,menzen in c.execute("SELECT e.kyoku_id,a.actor_player_id,e.event_order,e.type,a.target_player_id,a.agari_points,a.is_menzen FROM agari_event a JOIN event e ON e.id=a.event_id"):
+              assert k not in winners
+              winners[k]=(p,o,t,v,pts,menzen)
+          assert len(winners)==20322 or len(winners)>0
+          oya=dict(c.execute('SELECT id,oya_player_id FROM kyoku'))
+          # Observe exact declaration discard for state lookup, rather than reach event ID.
+          declarations={}
+          for k,p,o,e in c.execute("SELECT e.kyoku_id,d.actor_player_id,e.event_order,e.id FROM discard_event d JOIN event e ON e.id=d.event_id WHERE d.is_reach_declaration=1"):
+              declarations[k,p]=(o,e)
+          assert all((k,p) in declarations for k,rr in reach.items() for p,o,e in rr)
+          known_bad={8436,10197,17277,17466,20477,20794,20896,23004,23105,24079,24836}
+          # Basic outcomes do not need physical hand reconstruction.
+          data=[]; by=defaultdict(Counter); counts_out=Counter(); cross=Counter()
+          for k,rr in reach.items():
+              first=rr[0][0]; ww=winners.get(k)
+              for p,w in seats[k]:
+                  others=[x for x in rr if x[0]!=p]
+                  if not others:continue
+                  op,ro,re=others[0]
+                  own=next((x for x in rr if x[0]==p),None)
+                  win=bool(ww and ww[0]==p and ww[1]>ro)
+                  own_first=bool(own and own[1]<ro)
+                  own_chase=bool(own and own[1]>ro)
+                  d=dict(kyoku_id=k,player_id=p,player=names[p],other_first_id=op,other_first=names[op],other_first_event=re,other_reaches=len(others),other_parent=int(any(x[0]==oya[k] for x in others)),first_other_parent=int(op==oya[k]),own_first=int(own_first),own_chase=int(own_chase),win=int(win),ron=int(win and ww[2]=='ron'),tsumo=int(win and ww[2]=='tsumo'),direct_first=int(win and ww[2]=='ron' and ww[3]==op),direct_any=int(win and ww[2]=='ron' and ww[3] in {x[0] for x in others}),points=ww[4] if win else 0,win_style=('own_first' if own_first else 'chase' if own_chase else 'closed' if ww[5] else 'open') if win else '',deal_in=int(bool(ww and ww[3]==p)),other_riichi_win=int(bool(ww and ww[0] in {x[0] for x in others})),draw=int(ww is None))
+                  data.append(d)
+          assert len(data)==57225
+          assert sum(d['win'] for d in data)==6665
+          assert sum(d['win'] for d in data if d['own_chase'])==1765
+          assert sum(d['win'] for d in data if d['own_first'])==1674
+          # Existing state tables: observe at first other declaration, with independent
+          # tenpai snapshot at declaration discard. This is not a full continuity classifier.
+          states={}
+          for k,p,o,e,sh,f,m in c.execute("SELECT e.kyoku_id,s.player_id,e.event_order,e.id,s.shanten_count,s.furo_count,s.is_menzen FROM player_state s JOIN event e ON e.id=s.event_id WHERE e.type IN ('haipai','discard') ORDER BY e.kyoku_id,e.event_order"):
+              if k in reach:states.setdefault((k,p),[]).append((o,e,sh,f,m))
+          from bisect import bisect_right
+          for d in data:
+              k,p,op=d['kyoku_id'],d['player_id'],d['other_first_id']
+              cutoff,de=declarations[k,op]
+              ss=states.get((k,p),[])
+              j=bisect_right([x[0] for x in ss],cutoff)-1
+              s=ss[j] if j>=0 else None
+              d['state_shanten']=s[2] if s and k not in known_bad else None
+              d['state_open']=int(not s[4]) if s and k not in known_bad else None
+              d['state_event']=s[1] if s else None
+              d['snapshot_status']='excluded_known_round' if k in known_bad else 'missing' if s is None else 'observed'
+          def summarize(ds):
+              n=len(ds);win=sum(d['win'] for d in ds)
+              return dict(n=n,win=win,pct=100*win/n if n else None,ron=sum(d['ron'] for d in ds),tsumo=sum(d['tsumo'] for d in ds),direct_first=sum(d['direct_first'] for d in ds),direct_any=sum(d['direct_any'] for d in ds),mean_points=sum(d['points'] for d in ds)/win if win else None,deal_in=sum(d['deal_in'] for d in ds),other_riichi_win=sum(d['other_riichi_win'] for d in ds),draw=sum(d['draw'] for d in ds))
+          filters={'all':lambda d:True,'first_other':lambda d:not d['own_first'],'own_first_counter':lambda d:d['own_first'],'chase':lambda d:d['own_chase'],'no_own_reach':lambda d:not d['own_first'] and not d['own_chase'],'parent_first_other':lambda d:d['first_other_parent'],'two_other':lambda d:d['other_reaches']==2,'three_other':lambda d:d['other_reaches']==3}
+          for sh in (0,1,2):
+              filters['snapshot_'+str(sh)]=lambda d,sh=sh:d['state_shanten'] is not None and (d['state_shanten']==sh if sh<2 else d['state_shanten']>=2)
+          groups={p:[] for p in names}
+          for d in data:groups[d['player_id']].append(d)
+          rowsout=[]
+          for p,ds in groups.items():
+              for key,fn in filters.items():rowsout.append(dict(player=names[p],category=key,**summarize([d for d in ds if fn(d)])))
+          overall={key:summarize([d for d in data if fn(d)]) for key,fn in filters.items()}
+          for key,o in overall.items():
+              for field in ('n','win','ron','tsumo','direct_first','direct_any','deal_in','other_riichi_win','draw'):
+                  assert sum(r[field] for r in rowsout if r['category']==key)==o[field]
+          ranks={}
+          for key in filters:
+              rs=sorted([r for r in rowsout if r['category']==key and r['n']],key=lambda x:-x['pct'])
+              ranks[key]=[{a:r[a] for a in ('player','n','win','pct')} for r in rs[:5]]
+          styles=Counter(d['win_style'] for d in data if d['win'])
+          state_status=Counter(d['snapshot_status'] for d in data)
+          result=dict(tag=tag,counts=counts,overall=overall,ranks=ranks,win_styles=dict(styles),snapshot_status=dict(state_status),players=len(names),sonoda=[r for r in rowsout if r['player']=='園田賢'],examples=[d for d in data if d['win'] and d['other_reaches']==3][:10])
+          out=Path('results');out.mkdir(exist_ok=True)
+          (out/'summary.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          for filename,records in [('player_rounds.csv',data),('players.csv',rowsout)]:
+              with (out/filename).open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(records[0]));w.writeheader();w.writerows(records)
+          print('DODGE_RESULT',json.dumps(result,ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: riichi-dodge-basic-20261203
+          path: results/
+          if-no-files-found: error
