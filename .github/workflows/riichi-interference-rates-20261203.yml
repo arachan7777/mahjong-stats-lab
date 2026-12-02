@@ -1,0 +1,281 @@
+name: リーチ潰し発生率効率強度 20261203
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/riichi-interference-rates-20261203.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 正本検証と探索
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          names=dict(c.execute('SELECT id,name FROM player'))
+          seats=defaultdict(dict)
+          for k,p,w in c.execute('SELECT kyoku_id,player_id,player_wind FROM kyoku_player_result'):
+              seats[k][int(w[0])-1]=p
+          accepted=defaultdict(set)
+          for k,p in c.execute('SELECT e.kyoku_id,r.actor_player_id FROM reach_event r JOIN event e ON e.id=r.event_id WHERE r.is_accepted=1'):
+              accepted[k].add(p)
+          assert sum(map(len,accepted.values()))==22382
+          calls=('chi','pon','daiminkan','ankan','shominkan')
+          kans=('daiminkan','ankan','shominkan')
+          joins=' '.join('LEFT JOIN '+t+'_event '+t+' ON '+t+'.event_id=e.id' for t in calls)
+          q='''SELECT e.kyoku_id,e.event_order,e.id,e.type,
+          coalesce(d.actor_player_id,s.actor_player_id,a.actor_player_id,chi.actor_player_id,pon.actor_player_id,daiminkan.actor_player_id,ankan.actor_player_id,shominkan.actor_player_id),
+          coalesce(chi.target_player_id,pon.target_player_id,daiminkan.target_player_id),
+          d.is_rinshan,d.wall_remaining_count,s.is_reach_declaration
+          FROM event e LEFT JOIN draw_event d ON d.event_id=e.id
+          LEFT JOIN discard_event s ON s.event_id=e.id LEFT JOIN agari_event a ON a.event_id=e.id '''+joins+''' WHERE e.type IN ('draw','discard','chi','pon','daiminkan','ankan','shominkan','ron','tsumo','ryukyoku') ORDER BY e.kyoku_id,e.event_order,e.id'''
+          known_missing_first={10197,17277,17466,20477,20794,23004,23105,24079,8436}
+          known_bad=known_missing_first|{20896,24836}
+          known_flag={9046:974714,9888:1067729,18291:1990807,19513:2125888}
+          audit=Counter(); total=Counter(); by=defaultdict(Counter); per_type=defaultdict(Counter)
+          details=[]; errors=[]; cases=defaultdict(set); player_cases=defaultdict(set); exclusions=[]; known_rows=[]; flag_seen={}
+          kinds=('ippatsu','skip','haitei')
+          encounter=defaultdict(set); excluded_rounds=defaultdict(set); all_calls=[]; any_rounds=defaultdict(set); uncertain_calls=defaultdict(set); uncertain_rounds=defaultdict(set)
+          for k,ss in seats.items():
+              for p in ss.values():
+                  if accepted[k]-{p}:
+                      encounter[p].add(k)
+                      if k in known_bad:excluded_rounds[p].add(k)
+          def check(ok,code,*args):
+              if not ok:
+                  audit[code]+=1
+                  if len(errors)<50: errors.append([code,*args])
+          def process(k,rows):
+              audit['kyoku']+=1
+              if len(seats[k])!=4:
+                  check(False,'bad_seats',k);return
+              order=[seats[k][i] for i in range(4)]; pos={p:i for i,p in enumerate(order)}
+              nxt=lambda p:order[(pos[p]+1)%4]
+              def last(p,r):return order[(pos[p]+r-1)%4] if r>0 else None
+              live=set(); ipp=set(); remaining=70; expected=order[0]; last_discard=None
+              expected_rinshan=False; declared=set(); declaration_indices={}; successful_calls={}; ipp_pairs=set()
+              first_missing=rows[0][3]=='discard' and rows[0][4]==order[0]
+              duplicate=len(rows)>1 and rows[0][3]==rows[1][3]=='draw' and rows[0][4]==rows[1][4]==order[0]
+              if first_missing:
+                  check(k in known_missing_first,'new_missing_first',k)
+                  audit['known_missing_first']+=1
+              if duplicate:
+                  check(k==20896,'new_duplicate_first',k)
+                  audit['known_duplicate_first']+=1
+              if k in known_missing_first:check(first_missing,'known_first_not_confirmed',k,rows[0])
+              if k==20896:check(duplicate,'known_duplicate_not_confirmed',k)
+              if k in known_bad:known_rows.append(dict(kyoku_id=k,accepted=len(accepted[k]),first_missing=first_missing,duplicate=duplicate,missing_rinshan=k==24836))
+              for i,(_,o,e,t,p,target,rin,r,flag) in enumerate(rows):
+                  if t=='draw':
+                      if duplicate and i==1:
+                          check(p==order[0] and r==68,'known_duplicate_mismatch',k,e,p,r)
+                      else:check(p==expected,'draw_actor_mismatch',k,e,p,expected)
+                      inferred=expected_rinshan and not rin and known_flag.get(k)==e
+                      if inferred:flag_seen[k]=e;audit['known_rinshan_flag_override']+=1
+                      check(bool(rin or inferred)==expected_rinshan,'rinshan_mismatch',k,e,rin,expected_rinshan)
+                      check(r==remaining-1,'remaining_mismatch',k,e,r,remaining)
+                      remaining=r;expected=nxt(p);expected_rinshan=False
+                      audit['draw']+=1
+                      if r==0 and not (rin or inferred):audit['actual_haitei_draw']+=1
+                  elif t=='discard':
+                      last_discard=p;expected=nxt(p);expected_rinshan=False
+                      if flag and p in accepted[k]:
+                          live.add(p);ipp.add(p);declared.add(p);declaration_indices[p]=i;audit['accepted_declaration']+=1
+                      elif p in live:ipp.discard(p)
+                  elif t in calls:
+                      missing=False
+                      if t in kans:
+                          following=rows[i+1] if i+1<len(rows) else None
+                          if following and following[3]=='ron':
+                              audit['kan_robbed']+=1;continue
+                          if following and following[3]=='draw' and following[4]==p and following[7]==remaining-1:
+                              check(bool(following[6]) or known_flag.get(k)==following[2],'new_rinshan_flag_mismatch',k,e,following[2])
+                          elif k==24836 and e==2713205 and following and following[3]=='discard' and following[4]==p:
+                              missing=True;audit['known_missing_rinshan']+=1
+                          else:
+                              check(False,'unresolved_kan',k,e,t);continue
+                      audit['call_'+t]+=1;successful_calls[i]=p
+                      victims=live-{p}
+                      if t in ('chi','pon','daiminkan'):
+                          check(target==last_discard,'call_target_mismatch',k,e,target,last_discard)
+                          before=last(nxt(target),remaining)
+                          skipped=set()
+                          s=nxt(target);distance=0
+                          while s!=p:
+                              if distance<remaining:skipped.add(s)
+                              s=nxt(s);distance+=1
+                          after=last(nxt(p),remaining-(t=='daiminkan'))
+                          alt_skip={v for v in order if 0<(pos[v]-pos[target])%4<(pos[p]-pos[target])%4 and (pos[v]-pos[target])%4<=remaining}
+                          check(skipped==alt_skip,'skip_crosscheck',k,e)
+                          start_before=nxt(target)
+                      else:
+                          before=last(nxt(p),remaining)
+                          after=last(nxt(p),remaining-1)
+                          skipped=set();start_before=nxt(p)
+                      # Independent seat enumeration versus modular endpoint.
+                      def simulate(start,count):
+                          seq=[];cur=start
+                          for j in range(max(0,count)):
+                              seq.append(cur);cur=nxt(cur)
+                          return seq[-1] if seq else None
+                      check(before==simulate(start_before,remaining) and after==simulate(nxt(p),remaining-(t in kans)),'haitei_crosscheck',k,e)
+                      effects={'ippatsu':ipp-{p},'skip':skipped&victims,'haitei':({before} & victims) if before!=after else set()}
+                      if victims:
+                          total['calls_after_other_reach']+=1;by[p]['calls_after_other_reach']+=1
+                          excluded={}
+                          # Entire affected round is unsafe for absolute live-wall endpoint; local seat skip
+                          # is still observable except near the end, where a +/-1 count could change eligibility.
+                          if k in known_bad:
+                              excluded['haitei']='known_missing_or_duplicate_draw_in_round'
+                              if t in ('pon','daiminkan') and distance>0 and remaining<=3:
+                                  excluded['skip']='known_wall_uncertainty_near_end'
+                          any_effect=False; observed_types=set(); observed_victims=set(); observed_pairs=0
+                          for kind,vs in effects.items():
+                              if kind in excluded:
+                                  for b in (total,by[p],per_type[t]):b[kind+'_excluded_calls']+=1
+                                  exclusions.append(dict(kyoku_id=k,event_id=e,caller=names[p],kind=kind,reason=excluded[kind],remaining=remaining,provisional_victims=len(vs)))
+                                  continue
+                              for b in (total,by[p],per_type[t]):b[kind+'_eligible_calls']+=1
+                              if not vs:continue
+                              any_effect=True; observed_types.add(kind); observed_victims.update(vs); observed_pairs+=len(vs)
+                              for b in (total,by[p],per_type[t]):
+                                  b[kind+'_calls']+=1;b[kind+'_victims']+=len(vs)
+                              cases[kind].add(k);player_cases[p,kind].add(k)
+                              for v in sorted(vs):
+                                  if kind=='ippatsu':ipp_pairs.add((i,v))
+                                  details.append(dict(kyoku_id=k,event_id=e,event_order=o,caller=names[p],victim=names[v],call_type=t,kind=kind,remaining=remaining,haitei_before=names.get(before) if k not in known_bad else None,haitei_after=names.get(after) if k not in known_bad else None))
+                          all_calls.append(dict(kyoku_id=k,event_id=e,player_id=p,player=names[p],call_type=t,types=len(observed_types),victims=len(observed_victims),pairs=observed_pairs,ippatsu=int('ippatsu' in observed_types),skip=int('skip' in observed_types),haitei=int('haitei' in observed_types),excluded=';'.join(sorted(excluded))))
+                          if excluded and not any_effect:uncertain_calls[p].add(e);uncertain_rounds[p].add(k)
+                          if any_effect:
+                              any_rounds[p].add(k)
+                              total['any_observed_effect_calls']+=1;by[p]['any_observed_effect_calls']+=1;cases['any_observed_effect'].add(k)
+                      ipp.clear()
+                      if t in kans and not missing:expected=p;expected_rinshan=True
+                      else:expected=nxt(p);expected_rinshan=False
+                  elif t=='ryukyoku':
+                      check(remaining==0,'exhaust_remaining',k,e,remaining)
+                      audit['exhaust']+=1
+                  elif t in ('ron','tsumo'):
+                      if live-{p}:total['win_after_other_reach']+=1
+              check(declared==accepted[k],'declaration_mismatch',k,sorted(declared),sorted(accepted[k]))
+              # Independent interval check: first successful call after each declaration, before next discard by declarer.
+              expected_pairs=set()
+              for p,j in declaration_indices.items():
+                  deadline=next((i for i in range(j+1,len(rows)) if rows[i][3]=='discard' and rows[i][4]==p),len(rows))
+                  hit=next((i for i in range(j+1,deadline) if i in successful_calls),None)
+                  if hit is not None and successful_calls[hit]!=p:expected_pairs.add((hit,p))
+              check(ipp_pairs==expected_pairs,'ippatsu_crosscheck',k,sorted(ipp_pairs),sorted(expected_pairs))
+          current=None;rows=[]
+          for row in c.execute(q):
+              if row[0]!=current:
+                  if rows:process(current,rows)
+                  current=row[0];rows=[]
+              rows.append(row)
+          if rows:process(current,rows)
+          check(set(x['kyoku_id'] for x in known_rows)==known_bad,'known_round_set_mismatch')
+          check(flag_seen==known_flag,'known_flag_set_mismatch',flag_seen)
+          check(audit['known_missing_rinshan']==1,'known_missing_rinshan_count',audit['known_missing_rinshan'])
+          check(audit['accepted_declaration']==22382,'reach_count',audit['accepted_declaration'])
+          for kind in kinds:
+              check(total[kind+'_eligible_calls']+total[kind+'_excluded_calls']==total['calls_after_other_reach'],'denominator_partition',kind)
+              check(sum(v[kind+'_calls'] for v in by.values())==total[kind+'_calls'],'player_sum',kind)
+              check(sum(v[kind+'_victims'] for v in by.values())==total[kind+'_victims'],'victim_sum',kind)
+              check(sum(1 for d in details if d['kind']==kind)==total[kind+'_victims'],'detail_sum',kind)
+          out=Path('results');out.mkdir(exist_ok=True)
+          def pct(a,b):return 100*a/b if b else None
+          def avg(a,b):return a/b if b else None
+          per_calls=defaultdict(list)
+          for d in all_calls:per_calls[d['player_id']].append(d)
+          def make_row(p):
+              b=by[p];cc=per_calls[p]; positives=[d for d in cc if d['types']]
+              neg_unknown=uncertain_rounds[p]-any_rounds[p]
+              r={'player':names[p],'encounter_rounds':len(encounter[p]),'any_rounds':len(any_rounds[p]),'any_excluded_rounds':len(neg_unknown),'any_eligible_rounds':len(encounter[p])-len(neg_unknown),
+                 'calls_after_other_reach':len(cc),'any_calls':len(positives),'any_excluded_calls':len(uncertain_calls[p]),'any_eligible_calls':len(cc)-len(uncertain_calls[p])}
+              r['any_incidence_pct']=pct(r['any_rounds'],r['any_eligible_rounds'])
+              r['any_efficiency_pct']=pct(r['any_calls'],r['any_eligible_calls'])
+              complete_positive=[d for d in positives if not d['excluded']]
+              r['strength_eligible_calls']=len(complete_positive)
+              r['strength_excluded_calls']=len(positives)-len(complete_positive)
+              for field in ('types','victims','pairs'):
+                  r[field+'_sum']=sum(d[field] for d in complete_positive)
+                  r[field+'_avg']=avg(r[field+'_sum'],len(complete_positive))
+              r['multiple_types_calls']=sum(d['types']>=2 for d in complete_positive)
+              r['multiple_victims_calls']=sum(d['victims']>=2 for d in complete_positive)
+              for kind in kinds:
+                  for suffix in ('calls','victims','eligible_calls','excluded_calls'):r[kind+'_'+suffix]=b[kind+'_'+suffix]
+                  rr=player_cases[p,kind]
+                  # Haitei requires valid wall throughout the round; no-call rounds are certain negatives.
+                  unknown={d['kyoku_id'] for d in cc if kind in d['excluded'].split(';')}-rr
+                  r[kind+'_rounds']=len(rr)
+                  r[kind+'_excluded_rounds']=len(unknown)
+                  r[kind+'_eligible_rounds']=len(encounter[p])-len(unknown)
+                  r[kind+'_incidence_pct']=pct(len(rr),r[kind+'_eligible_rounds'])
+                  r[kind+'_efficiency_pct']=pct(b[kind+'_calls'],b[kind+'_eligible_calls'])
+              assert any_rounds[p]<=encounter[p]
+              assert len(cc)==b['calls_after_other_reach']
+              assert len(positives)==b['any_observed_effect_calls']
+              return r
+          players=[make_row(p) for p in names]
+          assert len(players)==56
+          assert len(all_calls)==5730 and len({d['event_id'] for d in all_calls})==5730
+          assert sum(r['any_calls'] for r in players)==3191
+          assert total['ippatsu_calls']==1895 and total['haitei_calls']==1726 and total['skip_calls']==293
+          assert sum(r['encounter_rounds'] for r in players)==sum(4 if len(a)>=2 else 3 if len(a)==1 else 0 for a in accepted.values())
+          sumkeys=['encounter_rounds','any_rounds','any_excluded_rounds','any_eligible_rounds','calls_after_other_reach','any_calls','any_excluded_calls','any_eligible_calls','strength_eligible_calls','strength_excluded_calls','types_sum','victims_sum','pairs_sum','multiple_types_calls','multiple_victims_calls']+[k+'_'+s for k in kinds for s in ('calls','victims','eligible_calls','excluded_calls','rounds','excluded_rounds','eligible_rounds')]
+          overall={k:sum(r[k] for r in players) for k in sumkeys}
+          overall['any_incidence_pct']=pct(overall['any_rounds'],overall['any_eligible_rounds'])
+          overall['any_efficiency_pct']=pct(overall['any_calls'],overall['any_eligible_calls'])
+          for field in ('types','victims','pairs'):overall[field+'_avg']=avg(overall[field+'_sum'],overall['strength_eligible_calls'])
+          for k in kinds:
+              overall[k+'_incidence_pct']=pct(overall[k+'_rounds'],overall[k+'_eligible_rounds'])
+              overall[k+'_efficiency_pct']=pct(overall[k+'_calls'],overall[k+'_eligible_calls'])
+          keys=['any_incidence_pct','any_efficiency_pct','types_avg','victims_avg','pairs_avg']+[k+'_'+s for k in kinds for s in ('incidence_pct','efficiency_pct')]
+          ranks={}
+          for key in keys:
+              ranked=sorted([r for r in players if r[key] is not None],key=lambda r:-r[key])
+              rank=0;prior=None
+              for i,r in enumerate(ranked,1):
+                  if r[key]!=prior:rank=i;prior=r[key]
+                  r[key+'_rank']=rank
+              ranks[key]=[dict(player=r['player'],value=r[key],rank=r[key+'_rank'],encounters=r['encounter_rounds'],calls=r['calls_after_other_reach'],positive_calls=r['any_calls'],strength_n=r['strength_eligible_calls']) for r in ranked[:5]]
+              for r in players:
+                  if r[key] is None:r[key+'_rank']=None
+          result=dict(tag=tag,counts=counts,audit=dict(audit),errors=errors,overall=overall,top=ranks,sonoda=next(r for r in players if r['player']=='園田賢'),definitions={'incidence':'player-round with any accepted other reach; positive unique player-round; exclude uncertain negative player-round','efficiency':'eligible calls after other accepted reach; exclude uncertain negative call','strength':'only completely observed positive calls; distinct types, distinct victims, type-victim pairs counted separately','scope':'all seasons all stages; no sample cutoff; raw rank'})
+          (out/'summary.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          for filename,records in [('events.csv',details),('players.csv',players),('exclusions.csv',exclusions),('known_rounds.csv',known_rows),('calls.csv',all_calls)]:
+              if records:
+                  with (out/filename).open('w',encoding='utf-8-sig',newline='') as f:
+                      w=csv.DictWriter(f,fieldnames=list(records[0]));w.writeheader();w.writerows(records)
+          print('RATES_RESULT',json.dumps(result,ensure_ascii=False),flush=True)
+          assert not errors,errors
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: riichi-interference-rates-20261203
+          path: results/
+          if-no-files-found: error
