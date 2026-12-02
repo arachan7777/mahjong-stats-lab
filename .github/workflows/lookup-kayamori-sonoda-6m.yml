@@ -1,0 +1,67 @@
+name: 局検索 20261202
+on:
+  push:
+    branches: [lookup-kayamori-sonoda-6m-20261202]
+    paths: ['.github/workflows/lookup-kayamori-sonoda-6m.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lookup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Search verified fixed database
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 https://github.com/konoui/m-league-game-db/releases/download/20261128-0102-1b6bd367/database.zip -o /tmp/db.zip
+          python - <<'PY'
+          import zipfile,shutil,hashlib,sqlite3,json
+          with zipfile.ZipFile('/tmp/db.zip') as z:
+              files=[x for x in z.infolist() if x.filename.endswith(('.sqlite3','.sqlite','.db'))]
+              assert len(files)==1
+              with z.open(files[0]) as s,open('/tmp/db.sqlite3','wb') as t: shutil.copyfileobj(s,t)
+          with open('/tmp/db.sqlite3','rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+          assert digest=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf',digest
+          c=sqlite3.connect('file:/tmp/db.sqlite3?mode=ro',uri=True)
+          c.row_factory=sqlite3.Row
+          assert [c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')]==[2084,25437,2779703]
+          sql="""
+          WITH accepted AS (
+            SELECT e.kyoku_id,e.id,e.event_order,r.actor_player_id,
+                   row_number() OVER(PARTITION BY e.kyoku_id ORDER BY e.event_order,e.id) AS rn
+            FROM reach_event r JOIN event e ON e.id=r.event_id
+            WHERE r.is_accepted=1
+          )
+          SELECT DISTINCT g.date,g.day_game_number,g.m_league_game_id,g.id AS game_id,
+            k.id AS kyoku_id,k.round,k.honba_count,d.event_order AS declaration_order,
+            t.waiting_tiles,t.waiting_type,t.dora_indicator_tile_count,
+            de.tile AS declaration_tile
+          FROM accepted a
+          JOIN kyoku k ON k.id=a.kyoku_id
+          JOIN game g ON g.id=k.game_id
+          JOIN player o ON o.id=k.oya_player_id
+          JOIN player p ON p.id=a.actor_player_id
+          JOIN event d ON d.kyoku_id=k.id AND d.event_order>a.event_order
+          JOIN discard_event de ON de.event_id=d.id AND de.actor_player_id=p.id AND de.is_reach_declaration=1
+          JOIN player_tenpai_state t ON t.event_id=d.id AND t.player_id=p.id AND t.is_actor=1
+          WHERE a.rn=1
+            AND replace(replace(o.name,' ',''),'　','')='園田賢'
+            AND replace(replace(p.name,' ',''),'　','')='茅森早香'
+            AND instr(','||replace(t.waiting_tiles,' ','')||',',',6m,')>0
+            AND EXISTS(SELECT 1 FROM dora_indicator_event di JOIN event e ON e.id=di.event_id
+              WHERE e.kyoku_id=k.id AND e.event_order<=d.event_order AND di.dora_type='omote' AND di.dora_indicator_tile='6m')
+          ORDER BY g.date,g.day_game_number,k.id
+          """
+          rows=[dict(r) for r in c.execute(sql)]
+          for r in rows:
+              r['result']=[dict(x) for x in c.execute("""SELECT e.type,p.name AS winner,q.name AS discarder FROM agari_event a JOIN event e ON e.id=a.event_id JOIN player p ON p.id=a.actor_player_id LEFT JOIN player q ON q.id=a.target_player_id WHERE e.kyoku_id=?""",(r['kyoku_id'],))]
+              r['players']=[x[0] for x in c.execute('SELECT p.name FROM game_player_result g JOIN player p ON p.id=g.player_id WHERE g.game_id=?',(r['game_id'],))]
+          print('LOOKUP_RESULT',json.dumps(rows,ensure_ascii=False),flush=True)
+          with open('lookup.json','w') as f: json.dump(rows,f,ensure_ascii=False,indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lookup-result
+          path: lookup.json
+          retention-days: 7
