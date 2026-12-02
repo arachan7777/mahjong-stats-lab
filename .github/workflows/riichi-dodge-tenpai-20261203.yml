@@ -1,0 +1,166 @@
+name: リーチ躱し先行後発テンパイ集計 20261203
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/riichi-dodge-tenpai-20261203.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore approved chronology code
+        run: |
+          git fetch --depth=1 origin c5be3e54c31030ddc0e291d5364d98e542dd5e33
+          mkdir -p approved-core
+          git archive FETCH_HEAD scripts | tar -x -C approved-core
+          python -m pip install mahjong==1.4.0
+          PYTHONPATH=approved-core/scripts python approved-core/scripts/test_dontsuka_v026_8.py
+      - name: 正本検証と探索
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          import sys
+          sys.path.insert(0,str(Path('approved-core/scripts').resolve()))
+          from dontsuka_v026_8_core import RoundTracker,STABLE,TENPAI,TERMINAL,state
+          from dontsuka_v026_2a_audit import events
+          from dontsuka_v026_7_core import hand_state
+          c.row_factory=sqlite3.Row
+          names=dict(c.execute('SELECT id,name FROM player'))
+          seats=defaultdict(set)
+          for k,p in c.execute('SELECT kyoku_id,player_id FROM kyoku_player_result'):seats[k].add(p)
+          reach=defaultdict(set)
+          for k,p in c.execute("SELECT e.kyoku_id,r.actor_player_id FROM reach_event r JOIN event e ON e.id=r.event_id WHERE r.is_accepted=1"):reach[k].add(p)
+          assert len(reach)==17589 and sum(map(len,reach.values()))==22382
+          wins={}
+          for k,p,t,v,pts,m,eid in c.execute("SELECT e.kyoku_id,a.actor_player_id,e.type,a.target_player_id,a.agari_points,a.is_menzen,e.id FROM agari_event a JOIN event e ON e.id=a.event_id"):
+              assert k not in wins
+              wins[k]=(p,t,v,pts,m,eid)
+          known_bad={8436,10197,17277,17466,20477,20794,20896,23004,23105,24079,24836}
+          kinds=('prior_damaten','later_damaten','prior_open','later_open')
+          data=[]; audits=Counter(); errors=[]; interval_rows=[]
+          def kind_at(tr,p):
+              a=tr.active.get(p)
+              if not a or not a.start_known:return None
+              # Existing stable observations carry the last physical state across
+              # a transient 14-tile draw or chi/pon, until the next stable state.
+              typ=a.states[-1]['state']
+              if typ not in ('damaten','open'):return None
+              fr=tr.first_reach['established_order']
+              if a.initial or a.start_event_order<fr:return 'prior_'+typ
+              if a.start_event_order>fr:return 'later_'+typ
+              return None
+          # Same approved tracker stable transitions, without the costly draw x opponent
+          # don-tsuka observation; no draw-based scoring or unrelated pairs needed.
+          class DodgeTracker(RoundTracker):
+              def feed(self,e,hits=()):
+                  k,p=e['type'],e.get('actor')
+                  if k=='draw':
+                      self.last=e
+                      self.replay.step(e);self.history.record(e)
+                      return None
+                  return super().feed(e,hits)
+          for k,rr in reach.items():
+              ps=seats[k]-rr
+              if not ps:continue
+              ww=wins.get(k); winp=ww[0] if ww else None
+              exposure=defaultdict(set); unknown=set(); win_class=None; win_start=None; win_state=None
+              if k not in known_bad:
+                  tr=DodgeTracker(k)
+                  try:
+                      for e in events(c,k):
+                          if e['type'] in TERMINAL:
+                              if ww and winp in ps:
+                                  a=tr.active.get(winp)
+                                  win_class=kind_at(tr,winp)
+                                  win_start=a.start_event_id if a else None
+                                  win_state=a.states[-1]['state'] if a else None
+                                  if win_class:exposure[winp].add(win_class)
+                                  if win_class and (win_class.endswith('damaten')!=bool(ww[4])):
+                                      raise ValueError(('winning menzen mismatch',k,winp,win_class,ww))
+                              tr.feed(e)
+                              break
+                          tr.feed(e)
+                          if tr.first_reach and (e['type'] in STABLE or e['type']=='reach'):
+                              for p in ps:
+                                  key=kind_at(tr,p)
+                                  if key:exposure[p].add(key)
+                                  if p in tr.uncertain:unknown.add(p)
+                      assert tr.finished and tr.first_reach
+                      assert set(tr.history.established)==rr
+                      for a in tr.finish():
+                          if a['player_id'] in ps:interval_rows.append(a)
+                      audits['replayed_rounds']+=1
+                  except Exception as ex:
+                      errors.append(dict(kyoku_id=k,error=repr(ex)))
+                      unknown.update(ps);exposure.clear();win_class=None
+              for p in ps:
+                  win=p==winp
+                  status='known_exception' if k in known_bad else 'replay_error' if k in {e['kyoku_id'] for e in errors[-1:]} else 'unknown_state' if p in unknown else 'ok'
+                  cat=win_class if win and status=='ok' else None
+                  if win and cat is None and status=='ok':status='unclassified_win'
+                  data.append(dict(kyoku_id=k,player_id=p,player=names[p],win=int(win),win_class=cat,win_start_event=win_start if win else None,win_state=win_state if win else None,exposure=';'.join(sorted(exposure[p])) if status=='ok' else '',status=status,ron=int(win and ww[1]=='ron'),tsumo=int(win and ww[1]=='tsumo'),direct=int(win and ww[1]=='ron' and ww[2] in rr),points=ww[3] if win else 0,menzen=int(ww[4]) if win else None,win_event=ww[5] if win else None))
+          assert len(data)==47974 and sum(d['win'] for d in data)==3226
+          assert sum(d['win'] and d['menzen'] for d in data)==874
+          assert sum(d['win'] and not d['menzen'] for d in data)==2352
+          assert len({(d['kyoku_id'],d['player_id']) for d in data})==len(data)
+          def summary(ds,k):
+              eligible=[d for d in ds if d['status']=='ok' and k in d['exposure'].split(';')]
+              ws=[d for d in ds if d['win_class']==k]
+              assert {(d['kyoku_id'],d['player_id']) for d in ws}<={(d['kyoku_id'],d['player_id']) for d in eligible}
+              return dict(n=len(eligible),win=len(ws),pct=100*len(ws)/len(eligible) if eligible else None,ron=sum(d['ron'] for d in ws),tsumo=sum(d['tsumo'] for d in ws),direct=sum(d['direct'] for d in ws),mean_points=sum(d['points'] for d in ws)/len(ws) if ws else None)
+          groups=defaultdict(list)
+          for d in data:groups[d['player_id']].append(d)
+          overall={k:summary(data,k) for k in kinds}
+          rowsout=[dict(player=names[p],kind=k,**summary(groups[p],k)) for p in names for k in kinds]
+          for k in kinds:
+              for f in ('n','win','ron','tsumo','direct'):assert sum(d[f] for d in rowsout if d['kind']==k)==overall[k][f]
+          rankings={}
+          for k in kinds:
+              rs=sorted([d for d in rowsout if d['kind']==k and d['n']],key=lambda d:-d['pct'])
+              rankings[k]=rs[:5]
+          statuses=Counter(d['status'] for d in data)
+          excluded_wins=[d for d in data if d['win'] and not d['win_class']]
+          assert sum(x['win'] for x in overall.values())+len(excluded_wins)==3226
+          result=dict(tag=tag,counts=counts,audits=dict(audits),statuses=dict(statuses),overall=overall,rankings=rankings,sonoda=[r for r in rowsout if r['player']=='園田賢'],excluded_wins=excluded_wins,errors=errors[:20],error_count=len(errors),interval_count=len(interval_rows),approved_core='c5be3e54c31030ddc0e291d5364d98e542dd5e33')
+          out=Path('results');out.mkdir(exist_ok=True)
+          (out/'summary.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          for filename,records in [('player_rounds.csv',data),('players.csv',rowsout),('exceptions.csv',[d for d in data if d['status']!='ok'])]:
+              if records:
+                  with (out/filename).open('w',encoding='utf-8-sig',newline='') as f:
+                      w=csv.DictWriter(f,fieldnames=list(records[0]));w.writeheader();w.writerows(records)
+          import gzip
+          with gzip.open(out/'intervals.jsonl.gz','wt',encoding='utf-8') as f:
+              for a in interval_rows:f.write(json.dumps(a,ensure_ascii=False)+'\\n')
+          print('DODGE_TENPAI_RESULT',json.dumps(result,ensure_ascii=False),flush=True)
+          assert not errors,errors[:10]
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: riichi-dodge-tenpai-20261203
+          path: results/
+          if-no-files-found: error
