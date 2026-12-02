@@ -55,8 +55,8 @@ jobs:
           """
           rows=[dict(r) for r in c.execute(sql)]
           for r in rows:
-              r['result']=[dict(x) for x in c.execute("""SELECT e.type,p.name AS winner,q.name AS discarder FROM agari_event a JOIN event e ON e.id=a.event_id JOIN player p ON p.id=a.actor_player_id LEFT JOIN player q ON q.id=a.target_player_id WHERE e.kyoku_id=?""",(r['kyoku_id'],))]
-              r['players']=[x[0] for x in c.execute('SELECT p.name FROM game_player_result g JOIN player p ON p.id=g.player_id WHERE g.game_id=?',(r['game_id'],))]
+              r['result']=[dict(x) for x in c.execute("""SELECT e.type,p.name AS winner,q.name AS discarder,a.agari_points,a.honba_points,a.kyotaku_points,a.revenue_points,a.agari_tile,a.fu,a.han,a.description FROM agari_event a JOIN event e ON e.id=a.event_id JOIN player p ON p.id=a.actor_player_id LEFT JOIN player q ON q.id=a.target_player_id WHERE e.kyoku_id=?""",(r['kyoku_id'],))]
+              r['players']=[dict(x) for x in c.execute('SELECT p.name,g.rank,g.score,round(g.league_points+g.penalty_league_points,1) AS points FROM game_player_result g JOIN player p ON p.id=g.player_id WHERE g.game_id=? ORDER BY g.rank',(r['game_id'],))]
           print('LOOKUP_RESULT',json.dumps(rows,ensure_ascii=False),flush=True)
           with open('lookup.json','w') as f: json.dump(rows,f,ensure_ascii=False,indent=2)
           PY
