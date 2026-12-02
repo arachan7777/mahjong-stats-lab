@@ -16,7 +16,7 @@ jobs:
           python-version: '3.12'
       - name: 正本検証と探索
         run: |
-          python -u - <<'PY'
+          PYTHONPATH=scripts python -u - <<'PY'
           import sqlite3,json,csv
           from pathlib import Path
           from collections import defaultdict,Counter
