@@ -1,0 +1,78 @@
+name: リーチ潰し例外調査 20261203
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/riichi-interference-exceptions-20261203.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 正本検証と探索
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          names=dict(c.execute('SELECT id,name FROM player'))
+          seats=defaultdict(dict)
+          for k,p,w in c.execute('SELECT kyoku_id,player_id,player_wind FROM kyoku_player_result'):
+              seats[k][int(w[0])-1]=p
+          accepted=defaultdict(set)
+          for k,p in c.execute('SELECT e.kyoku_id,r.actor_player_id FROM reach_event r JOIN event e ON e.id=r.event_id WHERE r.is_accepted=1'):
+              accepted[k].add(p)
+          assert sum(map(len,accepted.values()))==22382
+          calls=('chi','pon','daiminkan','ankan','shominkan')
+          kans=('daiminkan','ankan','shominkan')
+          joins=' '.join('LEFT JOIN '+t+'_event '+t+' ON '+t+'.event_id=e.id' for t in calls)
+          q='''SELECT e.kyoku_id,e.event_order,e.id,e.type,
+          coalesce(d.actor_player_id,s.actor_player_id,a.actor_player_id,chi.actor_player_id,pon.actor_player_id,daiminkan.actor_player_id,ankan.actor_player_id,shominkan.actor_player_id),
+          coalesce(chi.target_player_id,pon.target_player_id,daiminkan.target_player_id),
+          d.is_rinshan,d.wall_remaining_count,s.is_reach_declaration
+          FROM event e LEFT JOIN draw_event d ON d.event_id=e.id
+          LEFT JOIN discard_event s ON s.event_id=e.id LEFT JOIN agari_event a ON a.event_id=e.id '''+joins+''' WHERE e.type IN ('draw','discard','chi','pon','daiminkan','ankan','shominkan','ron','tsumo','ryukyoku') ORDER BY e.kyoku_id,e.event_order,e.id'''
+          focus=[9046,9888,18291,19513,20896,24836]
+          suspect={9046:[974336,974714],9888:[1067609,1067729],18291:[1990532,1990807],19513:[2125453,2125888],20896:[2278983],24836:[2713205]}
+          report={}
+          for k in focus:
+              raw=list(c.execute(q.replace('WHERE e.type IN','WHERE e.kyoku_id='+str(k)+' AND e.type IN')))
+              seq=[]
+              for _,o,e,t,p,target,rin,r,flag in raw:
+                  seq.append([e,o,t,names.get(p),names.get(target),rin,r,flag])
+              near=[]
+              for j,row in enumerate(seq):
+                  if row[0] in suspect[k] or row[2] in kans:
+                      near.append({'index':j,'event':row,'context':seq[max(0,j-4):j+6]})
+              report[k]={'seats':{i:names[p] for i,p in seats[k].items()},'accepted':[names[p] for p in accepted[k]],'near':near,'all':seq}
+          out=Path('results');out.mkdir(exist_ok=True)
+          (out/'exceptions.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print('EXCEPTIONS',json.dumps({k:{a:b for a,b in v.items() if a!='all'} for k,v in report.items()},ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: riichi-interference-exceptions-20261203
+          path: results/
+          if-no-files-found: error
