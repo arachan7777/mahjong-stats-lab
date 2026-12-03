@@ -1,0 +1,116 @@
+name: 第2回リーチ躱し独立監査 20261203
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/riichi-dodge-ep02-audit-20261203.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 正本検証と探索
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          from fractions import Fraction
+          c.row_factory=sqlite3.Row
+          q="""
+          WITH r AS (
+            SELECT e.kyoku_id k,r.actor_player_id p,e.event_order ord,e.id eid
+            FROM reach_event r JOIN event e ON e.id=r.event_id WHERE r.is_accepted=1
+          ), f AS (
+            SELECT s.kyoku_id k,s.player_id p,MIN(r.ord) other_ord,COUNT(*) other_n
+            FROM kyoku_player_result s JOIN r ON r.k=s.kyoku_id AND r.p<>s.player_id
+            GROUP BY s.kyoku_id,s.player_id
+          ), a AS (
+            SELECT e.kyoku_id k,e.event_order ord,e.id eid,e.type method,a.actor_player_id winner,a.target_player_id loser,a.agari_points points,a.is_menzen menzen
+            FROM agari_event a JOIN event e ON a.event_id=e.id
+          )
+          SELECT f.k kyoku_id,f.p player_id,p.name player,fr.p other_first_id,fr.eid other_first_event,
+                 f.other_n other_reaches,(fr.p=k.oya_player_id) first_other_parent,
+                 CASE WHEN own.ord<f.other_ord THEN 1 ELSE 0 END own_first,
+                 CASE WHEN own.ord>f.other_ord THEN 1 ELSE 0 END own_chase,
+                 CASE WHEN a.winner=f.p AND a.ord>f.other_ord THEN 1 ELSE 0 END win,
+                 CASE WHEN a.winner=f.p AND a.ord>f.other_ord AND a.method='ron' THEN 1 ELSE 0 END ron,
+                 CASE WHEN a.winner=f.p AND a.ord>f.other_ord AND a.method='tsumo' THEN 1 ELSE 0 END tsumo,
+                 CASE WHEN a.winner=f.p AND a.ord>f.other_ord AND a.method='ron' AND EXISTS(SELECT 1 FROM r WHERE r.k=f.k AND r.p=a.loser AND r.ord<a.ord) THEN 1 ELSE 0 END direct_any,
+                 CASE WHEN a.winner=f.p AND a.ord>f.other_ord THEN a.points ELSE 0 END points,
+                 CASE WHEN a.winner=f.p AND a.ord>f.other_ord THEN CASE WHEN own.ord<f.other_ord THEN 'own_first' WHEN own.ord>f.other_ord THEN 'chase' WHEN a.menzen=1 THEN 'closed' ELSE 'open' END ELSE '' END win_style,
+                 CASE WHEN a.loser=f.p AND a.method='ron' THEN 1 ELSE 0 END deal_in,
+                 CASE WHEN EXISTS(SELECT 1 FROM r WHERE r.k=f.k AND r.p=a.winner AND r.p<>f.p AND r.ord<a.ord) THEN 1 ELSE 0 END other_riichi_win,
+                 (a.eid IS NULL) draw,g.date,g.day_game_number,k.round,k.honba_count,a.eid win_event_id,a.ord win_order,
+                 (SELECT MAX(ord) FROM r WHERE r.k=f.k) final_reach_order
+          FROM f JOIN r fr ON fr.k=f.k AND fr.ord=f.other_ord
+          JOIN kyoku k ON k.id=f.k JOIN game g ON g.id=k.game_id JOIN player p ON p.id=f.p
+          LEFT JOIN r own ON own.k=f.k AND own.p=f.p LEFT JOIN a ON a.k=f.k
+          """
+          data=[dict(r) for r in c.execute(q)]
+          assert len(data)==57225==len({(d['kyoku_id'],d['player_id']) for d in data})
+          assert sum(d['win'] for d in data)==6665
+          names=[r[0] for r in c.execute('SELECT name FROM player ORDER BY id')]
+          assert len(names)==56
+          filters={'all':lambda d:True}
+          for prefix,v in [('parent_first_other',1),('child_first_other',0)]:
+              filters[prefix]=lambda d,v=v:d['first_other_parent']==v
+              filters[prefix+'_no_own_first']=lambda d,v=v:d['first_other_parent']==v and not d['own_first']
+          for n in (1,2,3):
+              filters[str(n)+'_other']=lambda d,n=n:d['other_reaches']==n
+              filters[str(n)+'_other_no_own_reach']=lambda d,n=n:d['other_reaches']==n and not d['own_first'] and not d['own_chase']
+              filters[str(n)+'_other_no_own_first']=lambda d,n=n:d['other_reaches']==n and not d['own_first']
+          def summarize(ds):
+              n=len(ds);w=sum(d['win'] for d in ds);pts=sum(d['points'] for d in ds);di=sum(d['deal_in'] for d in ds)
+              return dict(n=n,win=w,win_pct=100*w/n if n else None,ron=sum(d['ron'] for d in ds),tsumo=sum(d['tsumo'] for d in ds),direct_any=sum(d['direct_any'] for d in ds),deal_in=di,deal_in_pct=100*di/n if n else None,mean_win_points=pts/w if w else None,point_sum=pts,other_riichi_win=sum(d['other_riichi_win'] for d in ds),draw=sum(d['draw'] for d in ds))
+          overall={};rankings={};rows=[]
+          for cat,fn in filters.items():
+              ds=[d for d in data if fn(d)];overall[cat]=summarize(ds)
+              grouped=defaultdict(list)
+              for d in ds:grouped[d['player']].append(d)
+              rs=[dict(category=cat,player=p,**summarize(grouped[p])) for p in names]
+              rs.sort(key=lambda r: -Fraction(r['win'],r['n']) if r['n'] else 1)
+              for r in rs:r['rank']=1+sum(Fraction(z['win'],z['n'])>Fraction(r['win'],r['n']) for z in rs if z['n']) if r['n'] else None
+              rankings[cat]=rs;rows.extend(rs)
+          rare=[d for d in data if d['other_reaches']==3 and d['win']]
+          assert all(d['win_order']>d['final_reach_order'] for d in rare)
+          for d in rare:
+              d['reaches']=[dict(r) for r in c.execute('SELECT e.id,e.event_order,r.actor_player_id,p.name FROM event e JOIN reach_event r ON r.event_id=e.id JOIN player p ON p.id=r.actor_player_id WHERE e.kyoku_id=? AND r.is_accepted=1 ORDER BY e.event_order',(d['kyoku_id'],))]
+          result=dict(tag=tag,counts=counts,unique_rows=len(data),overall=overall,rankings={k:v[:6] for k,v in rankings.items()},parent200=sorted([r for r in rankings['parent_first_other_no_own_first'] if r['n']>=200],key=lambda r:-r['win_pct'])[:5],rare=rare)
+          out=Path('results');out.mkdir(exist_ok=True)
+          (out/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          for name,rs in [('overall.csv',[dict(category=k,**v) for k,v in overall.items()]),('player_rankings.csv',rows),('three_other_wins.csv',rare),('player_rounds.csv',data)]:
+              with (out/name).open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(dict.fromkeys(k for r in rs for k in r)));w.writeheader();w.writerows(rs)
+          print('KAWASHI02_AUDIT',json.dumps(result,ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: riichi-dodge-ep02-audit-20261203
+          path: results/
+          if-no-files-found: error
