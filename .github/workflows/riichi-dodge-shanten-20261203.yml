@@ -1,0 +1,158 @@
+name: リーチ躱し向聴数別逆転研究 20261203
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/riichi-dodge-shanten-20261203.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Restore approved chronology code
+        run: |
+          git fetch --depth=1 origin c5be3e54c31030ddc0e291d5364d98e542dd5e33
+          mkdir -p approved-core
+          git archive FETCH_HEAD scripts | tar -x -C approved-core
+          python -m pip install mahjong==1.4.0
+          PYTHONPATH=approved-core/scripts python approved-core/scripts/test_dontsuka_v026_8.py
+      - name: 正本検証と探索
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          import sys
+          sys.path.insert(0,str(Path('approved-core/scripts').resolve()))
+          from dontsuka_v026_2a_audit import events
+          from dontsuka_v026_6_core import Inventory,state
+          from dontsuka_v026_5a_core import sh,vector
+          from dontsuka_v026_7_core import History,hand_state
+          from dontsuka_v026_2b_replay import Ledger
+          c.row_factory=sqlite3.Row
+          names=dict(c.execute('SELECT id,name FROM player'))
+          seats=defaultdict(set);ends=defaultdict(dict)
+          for k,p,s in c.execute('SELECT kyoku_id,player_id,score FROM kyoku_player_result'):
+              seats[k].add(p);ends[k][p]=s
+          reach=defaultdict(list)
+          for k,p,o in c.execute("SELECT e.kyoku_id,r.actor_player_id,e.event_order FROM reach_event r JOIN event e ON e.id=r.event_id WHERE r.is_accepted=1 ORDER BY e.kyoku_id,e.event_order"):reach[k].append((p,o))
+          assert len(reach)==17589 and sum(map(len,reach.values()))==22382
+          wins={}
+          for k,p,t,v,pts,eid in c.execute("SELECT e.kyoku_id,a.actor_player_id,e.type,a.target_player_id,a.agari_points,e.id FROM agari_event a JOIN event e ON e.id=a.event_id"):
+              assert k not in wins
+              wins[k]=(p,t,v,pts,eid)
+          known_bad={8436,10197,17277,17466,20477,20794,20896,23004,23105,24079,24836}
+          # Recorded score delta versus independent approved transfer replay.
+          nets={};score_errors=[];start={};score_audit=Counter()
+          for g,k,oya,honba,pot in c.execute("SELECT k.game_id,k.id,k.oya_player_id,k.honba_count,k.kyotaku_count FROM kyoku k ORDER BY k.game_id,(SELECT MIN(event_order) FROM event WHERE kyoku_id=k.id),k.id"):
+              s=start.get(g,{p:25000 for p in seats[k]})
+              l=Ledger(s,pot,oya,honba)
+              for p,o in reach.get(k,[]):l.step('reach',dict(actor_player_id=p,is_accepted=1))
+              if k in wins:
+                  eid=wins[k][4];a=dict(c.execute('SELECT * FROM agari_event WHERE event_id=?',(eid,)).fetchone());l.step(wins[k][1],a)
+              else:
+                  delta={p:v for p,v in c.execute("SELECT r.player_id,r.tenpai_points FROM ryukyoku_player r JOIN event e ON e.id=r.ryukyoku_event_id WHERE e.kyoku_id=?",(k,))}
+                  l.step('ryukyoku',dict(delta=delta))
+              if l.s!=ends[k]:score_errors.append(dict(k=k,replay=l.s,recorded=ends[k]))
+              for p in s:nets[k,p]=ends[k][p]-s[p] if l.s==ends[k] else None
+              start[g]=ends[k];score_audit['rounds']+=1
+          # Player-round snapshot just after first other accepted declaration discard.
+          # Stop once all 3/4 observers have reached their snapshot; no future hand replay.
+          data=[];errors=[];audit=Counter()
+          for k,rr in reach.items():
+              targets={p:next(q for q,o in rr if q!=p) for p in seats[k] if any(q!=p for q,o in rr)}
+              snaps={};first={p:o for p,o in rr};ww=wins.get(k)
+              if k not in known_bad:
+                  rp=Inventory();hist=History()
+                  try:
+                      for e in events(c,k):
+                          t=e['type'];p=e.get('actor')
+                          if t in ('ron','tsumo','ryukyoku'):break
+                          rp.step(e);hist.record(e)
+                          if t=='discard' and e['declaration'] and p in hist.established:
+                              for q,op in targets.items():
+                                  if op!=p or q in snaps:continue
+                                  hs=hand_state(rp,q,13)
+                                  if hs['state']=='unknown':
+                                      snaps[q]=dict(shanten=None,status='abnormal_count',hand=None,reason=hs['reason'],event=e['id'])
+                                  elif hs['reason']=='structural_no_physical_wait':
+                                      snaps[q]=dict(shanten=None,status='no_physical_wait',hand=None,reason=hs['reason'],event=e['id'])
+                                  else:
+                                      snaps[q]=dict(shanten=hs['shanten'],status='ok',hand=','.join(rp.hands[q]),reason='',event=e['id'])
+                          if len(snaps)==len(targets):break
+                      assert len(snaps)==len(targets),(k,targets,snaps)
+                      audit['replayed_rounds']+=1
+                  except Exception as ex:
+                      errors.append(dict(k=k,error=repr(ex)))
+                      snaps={}
+              for p,op in targets.items():
+                  s=snaps.get(p,dict(shanten=None,status='known_exception' if k in known_bad else 'replay_error',hand=None,reason='',event=None))
+                  won=bool(ww and ww[0]==p)
+                  d=dict(kyoku_id=k,player_id=p,player=names[p],other_id=op,other=names[op],own_first=int(p in first and first[p]<first[op]),win=int(won),ron=int(won and ww[1]=='ron'),tsumo=int(won and ww[1]=='tsumo'),deal_in=int(bool(ww and ww[2]==p)),points=ww[3] if won else 0,net=nets[k,p],**s)
+                  data.append(d)
+          assert len(data)==57225 and sum(d['win'] for d in data)==6665
+          assert sum(d['win'] for d in data if not d['own_first'])==4991
+          labels=('0','1','2','3+')
+          def cat(d):
+              v=d['shanten']
+              return None if v is None else str(v) if v<3 else '3+'
+          def summary(ds):
+              n=len(ds);w=sum(d['win'] for d in ds);ns=[d['net'] for d in ds if d['net'] is not None]
+              return dict(n=n,win=w,pct=100*w/n if n else None,ron=sum(d['ron'] for d in ds),tsumo=sum(d['tsumo'] for d in ds),deal_in=sum(d['deal_in'] for d in ds),deal_in_pct=100*sum(d['deal_in'] for d in ds)/n if n else None,mean_points=sum(d['points'] for d in ds)/w if w else None,mean_net=sum(ns)/len(ns) if ns else None,net_n=len(ns),net_sum=sum(ns))
+          scopes={'all':data,'other_first':[d for d in data if not d['own_first']]}
+          overall={};ranks={};outrows=[]
+          for scope,ds in scopes.items():
+              overall[scope]={k:summary([d for d in ds if cat(d)==k]) for k in labels}
+              overall[scope]['excluded']=summary([d for d in ds if cat(d) is None])
+              assert sum(v['n'] for v in overall[scope].values())==len(ds)
+              assert sum(v['win'] for v in overall[scope].values())==sum(d['win'] for d in ds)
+              groups=defaultdict(list)
+              for d in ds:groups[d['player_id']].append(d)
+              ranks[scope]={}
+              for k in labels:
+                  rs=[dict(player=names[p],scope=scope,category=k,**summary([d for d in groups[p] if cat(d)==k])) for p in names]
+                  outrows.extend(rs)
+                  for key in ('n','win','deal_in','net_sum'):assert sum(r[key] for r in rs)==overall[scope][k][key]
+                  ranks[scope][k]=sorted([r for r in rs if r['n']],key=lambda r:-r['pct'])[:5]
+          rare=sorted([d for d in data if d['win'] and d['shanten'] is not None and d['shanten']>=3],key=lambda d:(-d['shanten'],-d['points']))
+          examples=[]
+          for d in rare[:12]:
+              m=dict(c.execute("SELECT k.game_id,k.round,k.honba_count,g.date,g.day_game_number FROM kyoku k JOIN game g ON g.id=k.game_id WHERE k.id=?",(d['kyoku_id'],)).fetchone())
+              examples.append(dict(d,**m))
+          result=dict(tag=tag,counts=counts,audit=dict(audit),score_audit=dict(score_audit),score_error_count=len(score_errors),score_errors=score_errors[:10],error_count=len(errors),errors=errors[:10],statuses=dict(Counter(d['status'] for d in data)),overall=overall,ranks=ranks,sonoda=[r for r in outrows if r['player']=='園田賢'],rare_counts=dict(Counter(d['shanten'] for d in rare)),examples=examples)
+          out=Path('results');out.mkdir(exist_ok=True)
+          (out/'summary.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          for filename,records in [('player_rounds.csv',data),('players.csv',outrows),('exceptions.csv',[d for d in data if d['status']!='ok']),('rare_wins.csv',rare)]:
+              if records:
+                  with (out/filename).open('w',encoding='utf-8-sig',newline='') as f:
+                      w=csv.DictWriter(f,fieldnames=list(records[0]));w.writeheader();w.writerows(records)
+          print('SHANTEN_DODGE_RESULT',json.dumps(result,ensure_ascii=False),flush=True)
+          assert not errors and not score_errors,(errors[:10],score_errors[:10])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: riichi-dodge-shanten-20261203
+          path: results/
+          if-no-files-found: error
