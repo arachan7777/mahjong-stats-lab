@@ -1,0 +1,67 @@
+name: 目視確認必要局 対局特定 20261203
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/visual-review-cases-20261203.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 正本検証と探索
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          ids=(8436,10197,17277,17466,20477,20794,20896,23004,23105,24079,24836,9046,9888,18291,19513)
+          names=dict(c.execute('SELECT id,name FROM player'))
+          c.row_factory=sqlite3.Row
+          out=[]
+          for k in ids:
+              m=dict(c.execute("SELECT k.*,g.date,ls.start_year,ss.stage FROM kyoku k JOIN game g ON g.id=k.game_id JOIN season_stage ss ON ss.id=g.season_stage_id JOIN league_season ls ON ls.id=ss.league_season_id WHERE k.id=?",(k,)).fetchone())
+              games=[dict(r) for r in c.execute('SELECT * FROM game WHERE date=? ORDER BY id',(m['date'],))]
+              m['same_date_games']=[g['id'] for g in games]
+              m['game_metadata']=next(g for g in games if g['id']==m['game_id'])
+              m['players']=[dict(r) for r in c.execute("SELECT r.player_wind,p.name FROM kyoku_player_result r JOIN player p ON p.id=r.player_id WHERE r.kyoku_id=? ORDER BY r.player_wind",(k,))]
+              rows=[dict(r) for r in c.execute("SELECT e.id,e.event_order,e.type,d.actor_player_id AS drawer,d.tile AS draw_tile,d.is_rinshan,d.wall_remaining_count,s.actor_player_id AS discarder,s.tile AS discard_tile FROM event e LEFT JOIN draw_event d ON d.event_id=e.id LEFT JOIN discard_event s ON s.event_id=e.id WHERE e.kyoku_id=? AND e.type IN ('draw','discard','ankan','shominkan','daiminkan','ron','tsumo') ORDER BY e.event_order,e.id",(k,))]
+              focal={9046:974336,9888:1067609,18291:1990532,19513:2125453,24836:2713205}
+              if k in focal:
+                  j=next(i for i,r in enumerate(rows) if r['id']==focal[k])
+                  m['events']=rows[max(0,j-2):j+5]
+                  typ=rows[j]['type']
+                  m['kan']=dict(c.execute('SELECT * FROM '+typ+'_event WHERE event_id=?',(focal[k],)).fetchone())
+              else:m['events']=rows[:5]
+              out.append(m)
+          print('VISUAL_REVIEW_RESULT',json.dumps(out,ensure_ascii=False),flush=True)
+          Path('results').mkdir(exist_ok=True)
+          Path('results/review.json').write_text(json.dumps(out,ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: visual-review-cases-20261203
+          path: results/
+          if-no-files-found: error
