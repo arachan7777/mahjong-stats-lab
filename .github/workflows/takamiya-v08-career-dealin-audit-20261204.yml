@@ -1,0 +1,85 @@
+name: 高宮v0.8全キャリア平均放銃打点検算 20261204
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/takamiya-v08-career-dealin-audit-20261204.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 正本検証と探索
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          from fractions import Fraction
+          c.row_factory=sqlite3.Row
+          print('SCHEMA',[(t,[tuple(r) for r in c.execute('PRAGMA table_info('+t+')')]) for t in ('game','season','kyoku','agari_event','event','kyoku_player_result')],flush=True)
+          # Calendar ranges separate complete M League seasons; verify the actual
+          # game dates and, when present, season column consistency.
+          periods=[('全キャリア','2018-07-01','2027-07-01')]
+          assert c.execute('SELECT MAX(date) FROM game').fetchone()[0]=='2026-11-27'
+          print('SEASON_DATES',[tuple(r) for r in c.execute("SELECT substr(date,1,4),substr(date,6,2),COUNT(*) FROM game GROUP BY 1,2 ORDER BY 1,2")],flush=True)
+          names=dict(c.execute('SELECT id,name FROM player ORDER BY id'))
+          assert len(names)==56
+          assert c.execute("SELECT COUNT(*) FROM agari_event a JOIN event e ON e.id=a.event_id WHERE e.type='ron' AND (a.target_player_id IS NULL OR a.agari_points IS NULL OR a.agari_points<=0)").fetchone()[0]==0
+          rows=[]; audit=[]
+          for label,lo,hi in periods:
+              participants={r[0]:tuple(r[1:]) for r in c.execute("""SELECT s.player_id,COUNT(DISTINCT g.id),COUNT(*) FROM kyoku_player_result s JOIN kyoku k ON k.id=s.kyoku_id JOIN game g ON g.id=k.game_id WHERE g.date>=? AND g.date<? GROUP BY s.player_id""",(lo,hi))}
+              ron={r[0]:tuple(r[1:]) for r in c.execute("""SELECT a.target_player_id,COUNT(*),SUM(a.agari_points) FROM agari_event a JOIN event e ON e.id=a.event_id JOIN kyoku k ON k.id=e.kyoku_id JOIN game g ON g.id=k.game_id WHERE e.type='ron' AND g.date>=? AND g.date<? GROUP BY a.target_player_id""",(lo,hi))}
+              assert set(ron)<=set(participants)
+              ranked={p:Fraction(total,n) for p,(n,total) in ron.items() if n}
+              period_rows=[]
+              for p in participants:
+                  n,total=ron.get(p,(0,0))
+                  rank=1+sum(v<ranked[p] for v in ranked.values()) if n else None
+                  games,hands=participants[p]
+                  period_rows.append(dict(period=label,from_date=lo,to_date_exclusive=hi,player_id=p,player=names[p],games=games,hands=hands,dealin_count=n,dealin_points_sum=total,mean_dealin_points=total/n if n else None,rank_low=rank,rank_population=len(ranked),participants=len(participants)))
+              period_rows.sort(key=lambda r:(r['rank_low'] is None,r['rank_low'] or 0,r['player_id']))
+              expected=c.execute("""SELECT COUNT(*),SUM(a.agari_points) FROM agari_event a JOIN event e ON e.id=a.event_id JOIN kyoku k ON k.id=e.kyoku_id JOIN game g ON g.id=k.game_id WHERE e.type='ron' AND g.date>=? AND g.date<?""",(lo,hi)).fetchone()
+              assert (sum(r['dealin_count'] for r in period_rows),sum(r['dealin_points_sum'] for r in period_rows))==tuple(expected)
+              actual_dates=tuple(c.execute('SELECT MIN(date),MAX(date),COUNT(*) FROM game WHERE date>=? AND date<?',(lo,hi)).fetchone())
+              audit.append(dict(period=label,dates=actual_dates,participants=len(participants),ranked=len(ranked),total_ron=expected[0],total_points=expected[1],takamiya=next(r for r in period_rows if r['player']=='高宮まり')))
+              rows.extend(period_rows)
+          assert len(rows)==56 and len(ranked)==56
+          assert sum(r['hands'] for r in rows)==25437*4
+          assert actual_dates[2]==2084
+          out=Path('results');out.mkdir(exist_ok=True)
+          with (out/'all_players_mean_dealin_points.csv').open('w',encoding='utf-8-sig',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+          result=dict(tag=tag,counts=counts,definition='ron target_player_id, agari_points excluding honba and kyotaku; all stages; pooled counts; exact fraction ascending rank; ties same rank; zero count unranked',audit=audit,rows=rows)
+          (out/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          print('TAKAMIYA_V08_AUDIT',json.dumps(result,ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: takamiya-v08-career-dealin-audit-20261204
+          path: results/
+          if-no-files-found: error
