@@ -1,0 +1,38 @@
+name: Split validated December database
+on:
+  push:
+    paths:
+      - '.github/workflows/split-db-20261205.yml'
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          curl -fL --retry 3 https://github.com/konoui/m-league-game-db/releases/download/20261205-0037-427eee44/database.zip -o database.zip
+          echo '466621e3b316de58bb22b868c00161d83eb97c05f746af0fabdd2fa27b8ddc67  database.zip' | sha256sum -c -
+          split -b 80M -d database.zip part
+          sha256sum part* > manifest.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: db-part00
+          path: part00
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: db-part01
+          path: part01
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: db-part02
+          path: part02
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: db-part03
+          path: part03
+          compression-level: 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: db-manifest
+          path: manifest.txt
