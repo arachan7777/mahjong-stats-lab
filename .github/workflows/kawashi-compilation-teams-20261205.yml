@@ -1,0 +1,63 @@
+name: 総集編 対局時所属照合
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/kawashi-compilation-teams-20261205.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 正本検証と探索
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          c.row_factory=sqlite3.Row
+          tables=[x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+          schema={t:[dict(x) for x in c.execute('pragma table_info("'+t+'")')] for t in tables if any(w in t.lower() for w in ('game','team','season','player')) and not t.startswith('sqlite_')}
+          print('TEAM_SCHEMA',json.dumps(schema,ensure_ascii=False),flush=True)
+          for t in schema:
+              if any(w in t.lower() for w in ('team','season')) or t in ('game','game_player_result','player'):
+                  print('TEAM_SAMPLE',t,json.dumps([dict(x) for x in c.execute('SELECT * FROM "'+t+'" LIMIT 5')],ensure_ascii=False),flush=True)
+          out=Path('results');out.mkdir(exist_ok=True)
+          # Export small relational tables containing game-time roster and team identity.
+          for t in schema:
+              cols={x['name'] for x in schema[t]}
+              if t in ('game','player','team','season','game_player_result') or ('team_id' in cols and ('player_id' in cols or 'season_id' in cols or 'game_id' in cols)):
+                  rows=[dict(x) for x in c.execute('SELECT * FROM "'+t+'"')]
+                  if rows:
+                      with (out/(t+'.csv')).open('w',encoding='utf-8-sig',newline='') as f:
+                          w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+          with (out/'kyoku_game.csv').open('w',encoding='utf-8-sig',newline='') as f:
+              w=csv.writer(f);w.writerow(['kyoku_id','game_id']);w.writerows(c.execute('SELECT id,game_id FROM kyoku'))
+          (out/'schema.json').write_text(json.dumps(schema,ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kawashi-compilation-team-source
+          path: results/
+          if-no-files-found: error
