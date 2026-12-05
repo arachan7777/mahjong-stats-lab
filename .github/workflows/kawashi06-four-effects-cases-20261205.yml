@@ -1,0 +1,71 @@
+name: リーチ潰し4効果 2局照合
+on:
+  push:
+    branches: [probe-riichi-interference-20261203]
+    paths: ['.github/workflows/kawashi06-four-effects-cases-20261205.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 正本検証と探索
+        run: |
+          PYTHONPATH=scripts python -u - <<'PY'
+          import sqlite3,json,csv
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from scripts.export_weekly_delta_20261128 import source_release,hash_file
+          from scripts.check_latest_db import download_asset,extract_sqlite
+          tag='20261128-0102-1b6bd367'
+          release,asset=source_release(tag)
+          assert release['tag_name']==tag
+          z=Path('source.zip'); db=Path('canonical.sqlite3')
+          sha=download_asset(asset['browser_download_url'],asset['size'],z)
+          assert not asset.get('digest') or asset['digest']=='sha256:'+sha
+          extract_sqlite(z,db)
+          assert hash_file(db)=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          c=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+          counts={t:c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t in ('game','kyoku','event')}
+          assert counts=={'game':2084,'kyoku':25437,'event':2779703},counts
+          print('SOURCE',counts,flush=True)
+          c.row_factory=sqlite3.Row
+          names=dict(c.execute('SELECT id,name FROM player'))
+          results=[]
+          for k,eid in [(5360,577692),(23325,2545234)]:
+              ky=dict(c.execute('SELECT * FROM kyoku WHERE id=?',(k,)).fetchone())
+              g=dict(c.execute('SELECT * FROM game WHERE id=?',(ky['game_id'],)).fetchone())
+              seats=[dict(x) for x in c.execute('SELECT * FROM kyoku_player_result WHERE kyoku_id=?',(k,))]
+              participants=[dict(x) for x in c.execute('SELECT * FROM game_player_result WHERE game_id=?',(ky['game_id'],))] if c.execute("SELECT 1 FROM sqlite_master WHERE name='game_player_result'").fetchone() else []
+              events=[]
+              for er in c.execute('SELECT * FROM event WHERE kyoku_id=? ORDER BY event_order',(k,)):
+                  er=dict(er); t=er['type']
+                  tab={'draw':'draw_event','discard':'discard_event','chi':'chi_event','pon':'pon_event','daiminkan':'daiminkan_event','ankan':'ankan_event','shominkan':'shominkan_event','reach':'reach_event','ron':'agari_event','tsumo':'agari_event','ryukyoku':'ryukyoku_event'}.get(t)
+                  if tab and c.execute("SELECT 1 FROM sqlite_master WHERE name=?",(tab,)).fetchone():
+                      er['detail']=[dict(x) for x in c.execute('SELECT * FROM '+tab+' WHERE event_id=?',(er['id'],))]
+                  events.append(er)
+              reaches=[dict(x) for x in c.execute('SELECT e.event_order,r.* FROM reach_event r JOIN event e ON e.id=r.event_id WHERE e.kyoku_id=? AND r.is_accepted=1 ORDER BY e.event_order',(k,))]
+              yaku=[dict(x) for x in c.execute('SELECT a.agari_event_id,y.name,a.han FROM agari_yaku a JOIN yaku_name y ON y.id=a.yaku_name_id JOIN event e ON e.id=a.agari_event_id WHERE e.kyoku_id=?',(k,))]
+              draws=[x for x in events if x['type']=='draw']
+              picked=next(i for i,x in enumerate(events) if x['id']==eid)
+              assert events[picked]['type'] in ('pon','chi')
+              nearby=events[max(0,picked-14):picked+6]
+              end=[x for x in events if x['type'] in ('ron','tsumo','ryukyoku')]
+              results.append(dict(kyoku=ky,game=g,seats=seats,participants=participants,names={s['player_id']:names[s['player_id']] for s in seats},reaches=reaches,nearby=nearby,end=end,yaku=yaku,draws_before={names[s['player_id']]:sum(x['event_order']<events[picked]['event_order'] and any(d.get('actor_player_id')==s['player_id'] for d in x.get('detail',[])) for x in draws) for s in seats},full_events=events))
+          out=Path('results');out.mkdir(exist_ok=True)
+          (out/'cases.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
+          for result in results:
+              print('FOUR_EFFECT_CASE',json.dumps({k:v for k,v in result.items() if k!='full_events'},ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kawashi06-four-effects-cases
+          path: results/
+          if-no-files-found: error
