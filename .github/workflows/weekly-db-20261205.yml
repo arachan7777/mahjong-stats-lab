@@ -1,0 +1,52 @@
+name: 20261205 database validation
+on:
+  push:
+    paths:
+      - '.github/workflows/weekly-db-20261205.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate pinned databases
+        run: |
+          mkdir -p out
+          PYTHONPATH=scripts python - <<'PY'
+          import verify_integrated_20261128 as v
+          import sqlite3,json,shutil
+          from pathlib import Path
+          p=Path('out')
+          old,oi=v.download_db('20261128-0102-1b6bd367',p)
+          assert oi['sqlite_sha256']=='105445b19f7ab829457b47dea49f24b97bc265eaf8aabb987da2379ba7f5c8cf'
+          new,ni=v.download_db('20261205-0037-427eee44',p)
+          c=sqlite3.connect(new)
+          c.execute('ATTACH DATABASE ? AS prev',(str(old),))
+          assert v.schema_rows(c,'main')==v.schema_rows(c,'prev')
+          dates=c.execute("SELECT date,count(*) FROM game WHERE date>'2026-11-27' GROUP BY date ORDER BY date").fetchall()
+          assert dates==[('2026-11-30',4),('2026-12-01',4),('2026-12-03',4),('2026-12-04',4)],dates
+          counts={}
+          for kind,t,_ in v.schema_rows(c,'main'):
+              if kind!='table': continue
+              q=v.q(t)
+              assert not c.execute(f'SELECT * FROM prev.{q} EXCEPT SELECT * FROM main.{q} LIMIT 1').fetchone(),t
+              counts[t]=[c.execute(f'SELECT count(*) FROM {db}.{q}').fetchone()[0] for db in ('prev','main')]
+          assert len(counts)==31 and counts['game']==[2084,2100]
+          assert c.execute('PRAGMA main.integrity_check').fetchone()[0]=='ok'
+          assert not c.execute('PRAGMA main.foreign_key_check').fetchone()
+          c.close()
+          (p/'manifest.json').write_text(json.dumps(dict(old=oi,new=ni,counts=counts,dates=dates),indent=2))
+          shutil.make_archive('validated-20261205','zip',p, new.name) if False else None
+          PY
+          cp out/20261205-0037-427eee44.zip validated-20261205.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: validated-db-20261205
+          path: |
+            validated-20261205.zip
+            out/manifest.json
+          compression-level: 0
+          if-no-files-found: error
